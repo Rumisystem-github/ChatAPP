@@ -111,6 +111,7 @@ struct App {
 	group_bar: gtk::Box,
 	left_list: gtk::ListBox,
 	left_header: gtk::Label,
+	left_menu_button: gtk::Button,
 	chat_title: gtk::Label,
 	member_icon_scroll: gtk::ScrolledWindow,
 	member_icon_box: gtk::Box,
@@ -1826,6 +1827,8 @@ impl App {
 		for child in self.left_list.children() {
 			self.left_list.remove(&child);
 		}
+		//ホーム（DM）ではグループメニューを出さない
+		self.left_menu_button.set_visible(self.current_is_home == false);
 		if self.current_is_home {
 			self.left_header.set_text("ホーム");
 			for dm in &self.dm_list_data {
@@ -3154,6 +3157,7 @@ fn build_ui_and_run(
 		group_bar,
 		left_list: left_list.clone(),
 		left_header,
+		left_menu_button: left_menu_button.clone(),
 		chat_title,
 		member_icon_scroll,
 		member_icon_box,
@@ -3367,8 +3371,9 @@ fn build_ui_and_run(
 	refresh_dm_list(&app);
 	refresh_group_list(&app);
 	window.show_all();
-	//show_allでホームでもメンバーアイコン列が出てしまうので、表示後に隠し直す
+	//show_allでホームでもメンバーアイコン列とグループメニューが出てしまうので、表示後に隠し直す
 	app.borrow().rebuild_member_icons();
+	app.borrow().rebuild_left_list();
 	gtk::main();
 }
 
