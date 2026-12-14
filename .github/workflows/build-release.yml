@@ -123,11 +123,11 @@ jobs:
           - name: linux-x86_64
             # 成果物のglibc要求を上げすぎないよう22.04でビルドする
             os: ubuntu-22.04
-          - name: macos-arm64
+          - name: macos-universal
+            # arm64ランナーでarm64+x86_64のFatバイナリを作る。
+            # IntelランナーはHomebrewボトルが無く依存が全部
+            # ソースビルドになり24分以上かかったため使わない
             os: macos-latest
-          - name: macos-x86_64
-            # Intel Mac。macos-13は廃止されたため15-intelを使う
-            os: macos-15-intel
           - name: windows-x86_64
             os: windows-latest
     steps:
@@ -175,27 +175,31 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-${{ runner.os }}-${{ hashFiles('.github/workflows/build-release.yml') }}
+          key: brew-${{ matrix.name }}-${{ hashFiles('.github/workflows/build-release.yml') }}
           restore-keys: |
-            brew-${{ runner.os }}-
+            brew-${{ matrix.name }}-
 
-      - name: 依存を入れる (macOS)
+      - name: 依存を入れる (macOS / arm64 + x86_64)
         if: runner.os == 'macOS'
         shell: bash
-          # gtk+3 / openssl@3 はHomebrewのkeg-only等があるため、
-          # pkg-configとopensslクレートの向き先を明示する
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           set -euo pipefail
-          brew install gtk+3 openssl@3 pkg-config dylibbundler ca-certificates \
-            adwaita-icon-theme hicolor-icon-theme librsvg
-          openssl_prefix="$(brew --prefix openssl@3)"
-          gtk_prefix="$(brew --prefix gtk+3)"
-          {
-            echo "PKG_CONFIG_PATH=${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pkgconfig"
-            echo "OPENSSL_DIR=${openssl_prefix}"
-            echo "OPENSSL_LIB_DIR=${openssl_prefix}/lib"
-            echo "OPENSSL_INCLUDE_DIR=${openssl_prefix}/include"
-          } >> "$GITHUB_ENV"
+          formulae="gtk+3 openssl@3 pkg-config dylibbundler ca-certificates adwaita-icon-theme hicolor-icon-theme librsvg"
+          # arm64用 (/opt/homebrew)
+          # shellcheck disable=SC2086
+          /opt/homebrew/bin/brew install $formulae
+          # x86_64用はRosetta経由のIntel用Homebrew (/usr/local) で用意する。
+          # Intel向けボトルが無い分はソースビルドになるが、
+          # Intelランナーではなくarm64ランナーの速さで回す
+          softwareupdate --install-rosetta --agree-to-license || true
+          if [ ! -x /usr/local/bin/brew ]; then
+            NONINTERACTIVE=1 arch -x86_64 /bin/bash -c \
+              "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          # shellcheck disable=SC2086
+          arch -x86_64 /usr/local/bin/brew install $formulae
 
       - name: 依存を入れる (Windows / MSYS2 UCRT64)
         if: runner.os == 'Windows'
@@ -216,9 +220,15 @@ jobs:
             mingw-w64-ucrt-x86_64-librsvg
             zip
 
-      - name: Rustを入れる (Linux / macOS)
-        if: runner.os != 'Windows'
+      - name: Rustを入れる (Linux)
+        if: runner.os == 'Linux'
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Rustを入れる (macOS)
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Rustを入れる (Windows)
         if: runner.os == 'Windows'
@@ -240,19 +250,62 @@ jobs:
             cargo-${{ matrix.name }}-
 
       # ---- ビルド ----
-      - name: テスト (Linux / macOS)
-        if: runner.os != 'Windows'
+      - name: テスト (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: cargo test --locked
 
-      - name: ビルド (Linux / macOS)
-        if: runner.os != 'Windows'
+      - name: ビルド (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: テスト (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         env:
-          # macOS成果物が最新OS専用にならないよう下限を指定する
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          # テストはネイティブ(arm64)だけ回す
+          openssl_prefix="$(/opt/homebrew/bin/brew --prefix openssl@3)"
+          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
+          PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
+          OPENSSL_DIR="${openssl_prefix}" \
+          OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
+          OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
+            cargo test --locked --target aarch64-apple-darwin
+
+      - name: ビルド (macOS / arm64 + x86_64)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          # 成果物が最新OS専用にならないよう下限を指定する
           # (Homebrewのdylib自体の下限がこれより高い場合はそちらが効く)
           MACOSX_DEPLOYMENT_TARGET: "12.0"
-        run: cargo build --release --locked
+        run: |
+          set -euo pipefail
+          # ---- arm64 ----
+          openssl_prefix="$(/opt/homebrew/bin/brew --prefix openssl@3)"
+          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
+          PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
+          OPENSSL_DIR="${openssl_prefix}" \
+          OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
+          OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
+            cargo build --release --locked --target aarch64-apple-darwin
+          # ---- x86_64 (依存はRosetta経由Intel Homebrewのもの) ----
+          openssl_prefix="$(arch -x86_64 /usr/local/bin/brew --prefix openssl@3)"
+          gtk_prefix="$(arch -x86_64 /usr/local/bin/brew --prefix gtk+3)"
+          PKG_CONFIG_ALLOW_CROSS=1 \
+          PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig" \
+          OPENSSL_DIR="${openssl_prefix}" \
+          OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
+          OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
+          CC_x86_64_apple_darwin="clang -arch x86_64" \
+          CXX_x86_64_apple_darwin="clang++ -arch x86_64" \
+            cargo build --release --locked --target x86_64-apple-darwin
 
       - name: テスト (Windows)
         if: runner.os == 'Windows'
@@ -305,22 +358,107 @@ jobs:
           tar -czf "dist/${dist}.tar.gz" -C dist "${dist}"
           rm -rf "dist/${dist}"
 
-      - name: 成果物を固める (macOS)
+      - name: 成果物を固める (macOS / universal)
         if: runner.os == 'macOS'
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
-          MATRIX_NAME: ${{ matrix.name }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           set -euo pipefail
-          dist="rumichat-${TAG}-${MATRIX_NAME}"
-          prefix="$(brew --prefix)"
+          dist="rumichat-${TAG}-macos-universal"
+          arm_prefix="$(/opt/homebrew/bin/brew --prefix)"
+          x86_prefix="$(arch -x86_64 /usr/local/bin/brew --prefix)"
           mkdir -p "dist/${dist}/lib" "dist/${dist}/share"
-          cp target/release/rumichat "dist/${dist}/"
           cp icon.png README.md LICENSE "dist/${dist}/"
 
-          # GTK実行時データ。dylibだけ同梱しても、Homebrewの無い環境では
-          # スキーマ・画像ローダー・IMモジュール・アイコンが見つからない
+          # ---- archごとにステージを作り、dylibbundlerで依存を同梱する ----
+          # stage_arm64 / stage_x86_64 に rumichat + lib/ ができる。
+          # install_nameは両archとも @executable_path/lib/... に揃うため、
+          # 後でlipo結合しても参照はそのまま使える
+          stage_arch() {
+            # $1=arch名 $2=brewの呼び方(配列代わりに文字列) $3=バイナリのパス
+            local arch_name="$1" brew_cmd="$2" binary="$3"
+            local stage="stage_${arch_name}"
+            mkdir -p "${stage}/lib"
+            cp "${binary}" "${stage}/rumichat"
+            # dlopenモジュール類は存在するものだけ同梱する
+            # (gioモジュールはglib-networking等が無いと存在しない)
+            local module_dir
+            for module_dir in \
+              "$($brew_cmd --prefix gdk-pixbuf 2>/dev/null)/lib/gdk-pixbuf-2.0" \
+              "$($brew_cmd --prefix gtk+3 2>/dev/null)/lib/gtk-3.0" \
+              "$($brew_cmd --prefix glib 2>/dev/null)/lib/gio"; do
+              if [ -d "$module_dir" ]; then
+                cp -RL "$module_dir" "${stage}/lib/"
+              else
+                echo "::warning::モジュールが見つからない (${arch_name}): $module_dir"
+              fi
+            done
+            # 壊れたシンボリックリンクは同梱前に除く
+            find "${stage}" -type l ! -exec test -e {} \; -delete
+            chmod -R u+w "${stage}/lib"
+            # Homebrewのdylibを同梱し、@executable_path/lib を参照させる。
+            # dlopenされるモジュール(.so)の依存も漏らさないよう全部渡す。
+            # -odはdest-dirの中身を全消去するため使わない
+            # (先にコピーしたモジュールまで消えてchmodで落ちる)
+            local bundle_args=(-of -cd -b -d "${stage}/lib" -p '@executable_path/lib/')
+            bundle_args+=(-x "${stage}/rumichat")
+            local module
+            while IFS= read -r module; do
+              bundle_args+=(-x "$module")
+            done < <(find "${stage}/lib" -type f -name '*.so' | sort)
+            /opt/homebrew/bin/dylibbundler "${bundle_args[@]}"
+          }
+          stage_arch arm64 "/opt/homebrew/bin/brew" \
+            target/aarch64-apple-darwin/release/rumichat
+          stage_arch x86_64 "arch -x86_64 /usr/local/bin/brew" \
+            target/x86_64-apple-darwin/release/rumichat
+
+          # ---- Fatバイナリ化 (本体 + lib配下のMach-O全部) ----
+          lipo -create stage_arm64/rumichat stage_x86_64/rumichat \
+            -output "dist/${dist}/rumichat"
+          # lib配下は両archの和集合を取り、同名Mach-Oはlipoで結合する。
+          # 片方にしか無いものは警告を出してそのまま入れる
+          # (もう片方のarchでは読み込めない可能性がある)
+          (cd stage_arm64/lib && find . -type f) > /tmp/arm_files.txt
+          (cd stage_x86_64/lib && find . -type f) > /tmp/x86_files.txt
+          sort -u /tmp/arm_files.txt /tmp/x86_files.txt > /tmp/all_files.txt
+          while IFS= read -r rel; do
+            rel="${rel#./}"
+            mkdir -p "dist/${dist}/lib/$(dirname "$rel")"
+            arm_file="stage_arm64/lib/${rel}"
+            x86_file="stage_x86_64/lib/${rel}"
+            if [ -f "$arm_file" ] && [ -f "$x86_file" ]; then
+              if file "$arm_file" | grep -q 'Mach-O'; then
+                if ! lipo -create "$arm_file" "$x86_file" \
+                    -output "dist/${dist}/lib/${rel}" 2>/dev/null; then
+                  echo "::warning::lipo結合に失敗、arm64版を入れる: ${rel}"
+                  cp "$arm_file" "dist/${dist}/lib/${rel}"
+                fi
+              else
+                # .cache等のデータファイルはarm64側を使う(パスは後で置換)
+                cp "$arm_file" "dist/${dist}/lib/${rel}"
+              fi
+            elif [ -f "$arm_file" ]; then
+              echo "::warning::arm64にしか無い: ${rel}"
+              cp "$arm_file" "dist/${dist}/lib/${rel}"
+            else
+              echo "::warning::x86_64にしか無い: ${rel}"
+              cp "$x86_file" "dist/${dist}/lib/${rel}"
+            fi
+          done < /tmp/all_files.txt
+          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
+          find "dist/${dist}/lib" -name '*.cache' \
+            -exec sed -i '' \
+              -e "s|${arm_prefix}/lib|@EXE_DIR@/lib|g" \
+              -e "s|${x86_prefix}/lib|@EXE_DIR@/lib|g" {} +
+          echo "本体のアーキテクチャ: $(lipo -info "dist/${dist}/rumichat")"
+
+          # ---- GTK実行時データ (arch非依存なのでarm64側から取る) ----
+          # dylibだけ同梱しても、Homebrewの無い環境では
+          # スキーマ・アイコン等が見つからない
+          brew_arm() { /opt/homebrew/bin/brew "$@"; }
           mkdir -p "dist/${dist}/share/glib-2.0/schemas"
           # Homebrewの配置は版で変わるため、存在するものだけ集める。
           # スキーマXMLがあればその場でコンパイルし、無ければ
@@ -328,7 +466,7 @@ jobs:
           # (GTK既定スキーマ無しでも起動はするが、設定が効かない)
           schema_found=0
           for formula in glib gtk+3; do
-            formula_prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+            formula_prefix="$(brew_arm --prefix "$formula" 2>/dev/null || true)"
             [ -n "$formula_prefix" ] || continue
             while IFS= read -r xml; do
               cp "$xml" "dist/${dist}/share/glib-2.0/schemas/"
@@ -336,73 +474,46 @@ jobs:
             done < <(find "$formula_prefix/share" -path '*/glib-2.0/schemas/*.xml' 2>/dev/null)
           done
           if [ "$schema_found" = 1 ]; then
-            compile_schemas="$(find "$(brew --prefix glib)/bin" -name 'glib-compile-schemas' 2>/dev/null | head -1)"
+            compile_schemas="$(find "$(brew_arm --prefix glib)/bin" -name 'glib-compile-schemas' 2>/dev/null | head -1)"
             if [ -n "$compile_schemas" ]; then
               "$compile_schemas" "dist/${dist}/share/glib-2.0/schemas" || \
                 echo "::warning::glib-compile-schemasに失敗"
             fi
           else
-            compiled="$(find "$(brew --prefix)/share" -name 'gschemas.compiled' 2>/dev/null | head -1)"
+            compiled="$(find "${arm_prefix}/share" -name 'gschemas.compiled' 2>/dev/null | head -1)"
             if [ -n "$compiled" ]; then
               cp "$compiled" "dist/${dist}/share/glib-2.0/schemas/"
             else
               echo "::warning::glibスキーマが見つからない。成果物にスキーマ無し"
             fi
           fi
-          # dlopenモジュール類も存在するものだけ同梱する
-          # (gioモジュールはglib-networking等が無いと存在しない)
-          for module_dir in \
-            "$(brew --prefix gdk-pixbuf 2>/dev/null)/lib/gdk-pixbuf-2.0" \
-            "$(brew --prefix gtk+3 2>/dev/null)/lib/gtk-3.0" \
-            "$(brew --prefix glib 2>/dev/null)/lib/gio"; do
-            if [ -d "$module_dir" ]; then
-              cp -RL "$module_dir" "dist/${dist}/lib/"
-            else
-              echo "::warning::モジュールが見つからない: $module_dir"
-            fi
-          done
-          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
-          find "dist/${dist}/lib" -name '*.cache' \
-            -exec sed -i '' "s|${prefix}/lib|@EXE_DIR@/lib|g" {} +
           mkdir -p "dist/${dist}/share/icons"
-          cp -RL "$(brew --prefix adwaita-icon-theme)/share/icons/Adwaita" \
+          cp -RL "$(brew_arm --prefix adwaita-icon-theme)/share/icons/Adwaita" \
             "dist/${dist}/share/icons/"
-          cp -RL "$(brew --prefix hicolor-icon-theme)/share/icons/hicolor" \
+          cp -RL "$(brew_arm --prefix hicolor-icon-theme)/share/icons/hicolor" \
             "dist/${dist}/share/icons/"
-          if [ -d "$(brew --prefix gtk+3)/share/themes" ]; then
-            cp -RL "$(brew --prefix gtk+3)/share/themes" "dist/${dist}/share/"
+          if [ -d "$(brew_arm --prefix gtk+3)/share/themes" ]; then
+            cp -RL "$(brew_arm --prefix gtk+3)/share/themes" "dist/${dist}/share/"
           fi
           mkdir -p "dist/${dist}/share/locale/ja/LC_MESSAGES"
           for formula in glib gtk+3 gdk-pixbuf; do
-            locale_dir="$(brew --prefix "$formula")/share/locale/ja/LC_MESSAGES"
+            locale_dir="$(brew_arm --prefix "$formula")/share/locale/ja/LC_MESSAGES"
             if [ -d "$locale_dir" ]; then
               cp "$locale_dir"/*.mo "dist/${dist}/share/locale/ja/LC_MESSAGES/" || true
             fi
           done
           mkdir -p "dist/${dist}/share/ssl/certs"
-          cp -L "${prefix}/etc/ca-certificates/cert.pem" \
+          cp -L "${arm_prefix}/etc/ca-certificates/cert.pem" \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
 
-          # 壊れたシンボリックリンクは同梱前に除く
-          find "dist/${dist}" -type l ! -exec test -e {} \; -delete
-          chmod -R u+w "dist/${dist}/lib"
-          # Homebrewのdylibを同梱し、@executable_path/lib を参照させる。
-          # dlopenされるモジュール(.so)の依存も漏らさないよう全部渡す。
-          # -odはdest-dirの中身を全消去するため使わない
-          # (先にコピーしたモジュールまで消えてchmodで落ちる)
-          bundle_args=(-of -cd -b -d "dist/${dist}/lib" -p '@executable_path/lib/')
-          bundle_args+=(-x "dist/${dist}/rumichat")
-          while IFS= read -r module; do
-            bundle_args+=(-x "$module")
-          done < <(find "dist/${dist}/lib" -type f -name '*.so' | sort)
-          dylibbundler "${bundle_args[@]}"
-          # install_name書き換えで署名が壊れるため、ad-hocで再署名する
+          # lipo結合とinstall_name書き換えで署名が壊れるため、
+          # ad-hocで再署名する
           # (Apple Siliconでは署名の無い/壊れた実行ファイルが起動しない)
           find "dist/${dist}" -type f \
             \( -name '*.dylib' -o -name '*.so' -o -name 'rumichat' \) \
             -exec codesign --force --sign - {} +
           tar -czf "dist/${dist}.tar.gz" -C dist "${dist}"
-          rm -rf "dist/${dist}"
+          rm -rf "dist/${dist}" stage_arm64 stage_x86_64
 
       - name: 成果物を固める (Windows)
         if: runner.os == 'Windows'
