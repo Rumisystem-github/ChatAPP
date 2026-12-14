@@ -60,6 +60,8 @@ struct MessageRow {
 	text: String,
 	create_at: String,
 	row: gtk::ListBoxRow,
+	separator: gtk::Label,
+	date_text: String,
 	head: gtk::Label,
 	body: gtk::Label,
 	icon: gtk::Image,
@@ -158,6 +160,181 @@ fn value_text(value: Option<&Value>) -> Option<String> {
 fn text_is_blank(text: &str) -> bool {
 	text.chars()
 		.all(|c| c.is_whitespace() || c == '\u{3000}')
+}
+
+//---------- メッセージ見出しの時刻 ----------
+//CREATE_ATはISO_OFFSET_DATE_TIME(+09:00)。表示はその壁時計のまま、
+//相対時刻の計算だけオフセットを引いてepoch秒にする
+fn now_epoch() -> i64 {
+	match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+		Ok(duration) => duration.as_secs() as i64,
+		Err(_) => 0,
+	}
+}
+
+//1970-01-01からの日数(Howard Hinnantのdays_from_civil)
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+	let year = if month <= 2 { year - 1 } else { year };
+	let era = if year >= 0 { year } else { year - 399 } / 400;
+	let year_of_era = year - era * 400;
+	let month_prime = if month > 2 { month - 3 } else { month + 9 };
+	let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+	let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+	era * 146097 + day_of_era - 719468
+}
+
+//戻り値は(年,月,日,時,分,秒,epoch秒)。解釈できなければNone
+fn parse_create_at(text: &str) -> Option<(i64, i64, i64, i64, i64, i64, i64)> {
+	let bytes = text.as_bytes();
+	if bytes.len() < 19 {
+		return None;
+	}
+	if bytes[4] != b'-'
+		|| bytes[7] != b'-'
+		|| (bytes[10] != b'T' && bytes[10] != b' ')
+		|| bytes[13] != b':'
+		|| bytes[16] != b':'
+	{
+		return None;
+	}
+	let number = |start: usize, len: usize| -> Option<i64> {
+		let mut value: i64 = 0;
+		for byte in bytes.iter().skip(start).take(len) {
+			if byte.is_ascii_digit() == false {
+				return None;
+			}
+			value = value * 10 + (byte - b'0') as i64;
+		}
+		Some(value)
+	};
+	let year = number(0, 4)?;
+	let month = number(5, 2)?;
+	let day = number(8, 2)?;
+	let hour = number(11, 2)?;
+	let minute = number(14, 2)?;
+	let second = number(17, 2)?;
+	if (1..=12).contains(&month) == false
+		|| (1..=31).contains(&day) == false
+		|| hour > 23
+		|| minute > 59
+		|| second > 60
+	{
+		return None;
+	}
+	//小数秒を飛ばしてオフセットを読む。無ければサーバー時刻のJSTとみなす
+	let mut pos = 19;
+	if pos < bytes.len() && bytes[pos] == b'.' {
+		pos += 1;
+		while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+			pos += 1;
+		}
+	}
+	let mut offset_second: i64 = 9 * 3600;
+	if pos < bytes.len() {
+		if bytes[pos] == b'Z' {
+			offset_second = 0;
+		} else if bytes[pos] == b'+' || bytes[pos] == b'-' {
+			let sign: i64 = if bytes[pos] == b'-' { -1 } else { 1 };
+			//+09:00 / +0900 / +09 の形を受ける
+			let digit_list: Vec<u8> = bytes[pos + 1..]
+				.iter()
+				.filter(|b| b.is_ascii_digit())
+				.cloned()
+				.collect();
+			if digit_list.len() < 2 {
+				return None;
+			}
+			let offset_hour = ((digit_list[0] - b'0') * 10 + (digit_list[1] - b'0')) as i64;
+			let offset_minute = if digit_list.len() >= 4 {
+				((digit_list[2] - b'0') * 10 + (digit_list[3] - b'0')) as i64
+			} else {
+				0
+			};
+			offset_second = sign * (offset_hour * 3600 + offset_minute * 60);
+		} else {
+			return None;
+		}
+	}
+	let epoch = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+		- offset_second;
+	Some((year, month, day, hour, minute, second, epoch))
+}
+
+//経過秒を単位付きにする。月は30日、年は365日で数える
+fn relative_time_text(create_epoch: i64, now: i64) -> String {
+	//時計のずれで未来になっても0秒前で止める
+	let diff = (now - create_epoch).max(0);
+	if diff < 60 {
+		format!("{}秒前", diff)
+	} else if diff < 3600 {
+		format!("{}分前", diff / 60)
+	} else if diff < 86400 {
+		format!("{}時間前", diff / 3600)
+	} else if diff < 86400 * 30 {
+		format!("{}日前", diff / 86400)
+	} else if diff < 86400 * 365 {
+		format!("{}ヶ月前", diff / (86400 * 30))
+	} else {
+		format!("{}年前", diff / (86400 * 365))
+	}
+}
+
+//{名前} {0000年00月00日 00時00分00秒} (n秒前)
+fn message_head_text(name: &str, create_at: &str, now: i64) -> String {
+	match parse_create_at(create_at) {
+		Some((year, month, day, hour, minute, second, epoch)) => format!(
+			"{} {:04}年{:02}月{:02}日 {:02}時{:02}分{:02}秒 ({})",
+			name,
+			year,
+			month,
+			day,
+			hour,
+			minute,
+			second,
+			relative_time_text(epoch, now)
+		),
+		None => {
+			if create_at.is_empty() {
+				name.to_string()
+			} else {
+				format!("{} {}", name, create_at)
+			}
+		}
+	}
+}
+
+//epoch秒からJSTの日付文字列(0000年00月00日)を作る。ダミーの日付区切り用
+fn jst_date_text(epoch: i64) -> String {
+	let days = (epoch + 9 * 3600).div_euclid(86400);
+	//days_from_civilの逆変換
+	let z = days + 719468;
+	let era = if z >= 0 { z } else { z - 146096 } / 146097;
+	let day_of_era = z - era * 146097;
+	let year_of_era =
+		(day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+	let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+	let month_prime = (5 * day_of_year + 2) / 153;
+	let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+	let month = if month_prime < 10 {
+		month_prime + 3
+	} else {
+		month_prime - 9
+	};
+	let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
+	format!("{:04}年{:02}月{:02}日", year, month, day)
+}
+
+//行の日付区切り用日付。CREATE_ATのローカル日付、ダミーは送信時点のJST日付
+fn row_date_text(create_at: &str, dummy_token: i64) -> String {
+	if dummy_token != 0 {
+		return jst_date_text(now_epoch());
+	}
+	match parse_create_at(create_at) {
+		Some((year, month, day, _, _, _, _)) => {
+			format!("{:04}年{:02}月{:02}日", year, month, day)
+		}
+		None => String::new(),
+	}
 }
 
 fn show_error(app: &App, detail: &str) {
@@ -551,10 +728,8 @@ impl App {
 			format!("{}  送信中…", who)
 		} else if row.edit_pending {
 			format!("{}  #{}  編集送信中…", who, row.message_id)
-		} else if row.create_at.is_empty() == false {
-			format!("{}  #{}  {}", who, row.message_id, row.create_at)
 		} else {
-			format!("{}  #{}", who, row.message_id)
+			message_head_text(&who, &row.create_at, now_epoch())
 		};
 		row.head.set_text(&head);
 	}
@@ -574,15 +749,21 @@ fn make_message_row(
 		let who = borrowed.display_name(user_id);
 		let head = if dummy_token != 0 {
 			format!("{}  送信中…", who)
-		} else if create_at.is_empty() == false {
-			format!("{}  #{}  {}", who, message_id, create_at)
 		} else {
-			format!("{}  #{}", who, message_id)
+			message_head_text(&who, create_at, now_epoch())
 		};
 		(borrowed.icon_pixbuf(user_id, 36), head)
 	};
 	let row = gtk::ListBoxRow::new();
 	row.set_widget_name("message-row");
+	//日付区切り。表示・非表示はrecompute_date_separatorsが決める
+	let separator = gtk::Label::new(None);
+	separator.set_halign(gtk::Align::Center);
+	separator.set_margin_top(7);
+	separator.set_margin_bottom(7);
+	//show_allで勝手に表示されないようにする
+	separator.set_no_show_all(true);
+	separator.hide();
 	let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
 	let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
 	let head = gtk::Label::new(Some(&head_text));
@@ -636,7 +817,10 @@ fn make_message_row(
 	hbox.set_margin_end(14);
 	hbox.set_margin_top(7);
 	hbox.set_margin_bottom(7);
-	row.add(&hbox);
+	let outer_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	outer_vbox.pack_start(&separator, false, false, 0);
+	outer_vbox.pack_start(&hbox, false, false, 0);
+	row.add(&outer_vbox);
 	if dummy_token != 0 {
 		row.set_opacity(0.45);
 	}
@@ -687,6 +871,8 @@ fn make_message_row(
 		text: text.to_string(),
 		create_at: create_at.to_string(),
 		row,
+		separator,
+		date_text: row_date_text(create_at, dummy_token),
 		head,
 		body,
 		icon,
@@ -711,6 +897,28 @@ fn is_near_bottom(app: &App) -> bool {
 	adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0
 }
 
+//日付が変わる境目にだけ区切りを出す。行の追加・削除のたびに呼び直す形で、
+//履歴・新着・ページング・削除・ダミー差し替えのどの経路でも重複や欠けが出ない
+fn recompute_date_separators(app: &App) {
+	let mut previous_date: Option<&str> = None;
+	for row in &app.rows {
+		if row.date_text.is_empty() {
+			row.separator.hide();
+			continue;
+		}
+		if previous_date == Some(row.date_text.as_str()) {
+			row.separator.hide();
+		} else {
+			let text = format!("----------{}----------", row.date_text);
+			if row.separator.text().as_str() != text {
+				row.separator.set_text(&text);
+			}
+			row.separator.show();
+		}
+		previous_date = Some(row.date_text.as_str());
+	}
+}
+
 fn insert_row_sorted(app: &SharedApp, new_row: MessageRow) {
 	let near_bottom = is_near_bottom(&app.borrow());
 	let position = {
@@ -726,6 +934,7 @@ fn insert_row_sorted(app: &SharedApp, new_row: MessageRow) {
 		borrowed.msg_list.insert(&new_row.row, position as i32);
 		new_row.row.show_all();
 		borrowed.rows.insert(position, new_row);
+		recompute_date_separators(&borrowed);
 	}
 	if near_bottom {
 		scroll_to_bottom(app);
@@ -735,6 +944,7 @@ fn insert_row_sorted(app: &SharedApp, new_row: MessageRow) {
 fn remove_row_at(app: &mut App, index: usize) {
 	let removed = app.rows.remove(index);
 	app.msg_list.remove(&removed.row);
+	recompute_date_separators(app);
 }
 
 fn clear_message_list(app: &mut App) {
@@ -862,6 +1072,7 @@ fn add_dummy_message(app: &SharedApp, room_id: i64, text: &str) -> i64 {
 		borrowed.msg_list.add(&row.row);
 		row.row.show_all();
 		borrowed.rows.push(row);
+		recompute_date_separators(&borrowed);
 	}
 	scroll_to_bottom(app);
 	token
@@ -1395,22 +1606,7 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 							.map(|(i, _)| i)
 							.collect();
 						for index in index_list {
-							let row = &borrowed.rows[index];
-							let head = if row.create_at.is_empty() == false {
-								format!(
-									"{}  #{}  {}",
-									borrowed.display_name(row.user_id),
-									row.message_id,
-									row.create_at
-								)
-							} else {
-								format!(
-									"{}  #{}",
-									borrowed.display_name(row.user_id),
-									row.message_id
-								)
-							};
-							borrowed.rows[index].head.set_text(&head);
+							borrowed.update_row_head(&borrowed.rows[index]);
 						}
 					} else {
 						borrowed.pending_update.insert(message_id, new_text);
@@ -1945,6 +2141,11 @@ fn handle_job(app: &SharedApp, job: Job) {
 							row.body.set_markup(&build_message_markup(&original_text));
 							row.edit_pending = false;
 							row.row.set_opacity(1.0);
+						}
+					}
+					for row in &borrowed.rows {
+						if row.message_id == message_id && row.dummy_token == 0 {
+							borrowed.update_row_head(row);
 						}
 					}
 				}
@@ -2590,6 +2791,28 @@ fn build_ui_and_run(
 		net::stream_thread(config, auth, first_stream, stream_sender);
 	});
 
+	//相対時刻(n秒前)をリアルタイム更新する。変わった見出しだけ書き換えるので
+	//行が多くても再描画は最小限で済む
+	let app_clock = app.clone();
+	glib::timeout_add_local(Duration::from_secs(1), move || {
+		if let Ok(borrowed) = app_clock.try_borrow() {
+			let now = now_epoch();
+			for row in &borrowed.rows {
+				if row.dummy_token == 0 && row.edit_pending == false {
+					let head = message_head_text(
+						&borrowed.display_name(row.user_id),
+						&row.create_at,
+						now,
+					);
+					if row.head.text().as_str() != head {
+						row.head.set_text(&head);
+					}
+				}
+			}
+		}
+		glib::ControlFlow::Continue
+	});
+
 	//ジョブ・ストリームのポーリング
 	let app_poll = app.clone();
 	glib::timeout_add_local(Duration::from_millis(50), move || {
@@ -2656,4 +2879,75 @@ fn open_dm_by_uid(app: &SharedApp) {
 			None => Job::DmOpen(Err("ユーザーが見つかりませんでした".to_string())),
 		}
 	});
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parse_create_at_iso_offset() {
+		let parsed = parse_create_at("2026-12-14T11:40:07+09:00").unwrap();
+		assert_eq!(parsed, (2026, 12, 14, 11, 40, 7, 1797216007));
+	}
+
+	#[test]
+	fn parse_create_at_variants() {
+		//Z・小数秒・空白区切り・オフセット無し(JST扱い)
+		assert_eq!(
+			parse_create_at("2026-12-14T02:40:07Z").unwrap().6,
+			1797216007
+		);
+		assert_eq!(
+			parse_create_at("2026-12-14T11:40:07.123+09:00").unwrap().6,
+			1797216007
+		);
+		assert_eq!(
+			parse_create_at("2026-12-14 11:40:07").unwrap().6,
+			1797216007
+		);
+		assert!(parse_create_at("").is_none());
+		assert!(parse_create_at("2026/12/14 11:40:07").is_none());
+		assert!(parse_create_at("2026-13-14T11:40:07+09:00").is_none());
+	}
+
+	#[test]
+	fn relative_time_units() {
+		let base = 1797216007;
+		assert_eq!(relative_time_text(base, base), "0秒前");
+		assert_eq!(relative_time_text(base, base + 59), "59秒前");
+		assert_eq!(relative_time_text(base, base + 60), "1分前");
+		assert_eq!(relative_time_text(base, base + 3599), "59分前");
+		assert_eq!(relative_time_text(base, base + 3600), "1時間前");
+		assert_eq!(relative_time_text(base, base + 86399), "23時間前");
+		assert_eq!(relative_time_text(base, base + 86400), "1日前");
+		assert_eq!(relative_time_text(base, base + 86400 * 29), "29日前");
+		assert_eq!(relative_time_text(base, base + 86400 * 30), "1ヶ月前");
+		assert_eq!(relative_time_text(base, base + 86400 * 364), "12ヶ月前");
+		assert_eq!(relative_time_text(base, base + 86400 * 365), "1年前");
+		assert_eq!(relative_time_text(base, base + 86400 * 365 * 3), "3年前");
+		//未来は0秒前で止める
+		assert_eq!(relative_time_text(base, base - 100), "0秒前");
+	}
+
+	#[test]
+	fn head_text_format() {
+		assert_eq!(
+			message_head_text("るみ", "2026-12-14T11:40:07+09:00", 1797216007 + 65),
+			"るみ 2026年12月14日 11時40分07秒 (1分前)"
+		);
+		assert_eq!(message_head_text("るみ", "", 0), "るみ");
+	}
+
+	#[test]
+	fn jst_date_text_round_trip() {
+		assert_eq!(jst_date_text(1797216007), "2026年12月14日");
+		//JST 2027-01-01 00:00:00 = UTC 2026-12-31 15:00:00
+		assert_eq!(jst_date_text(1798729200), "2027年01月01日");
+		assert_eq!(
+			row_date_text("2027-12-25T00:00:01+09:00", 0),
+			"2027年12月25日"
+		);
+		assert_eq!(row_date_text("", 0), "");
+	}
 }
