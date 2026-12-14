@@ -1822,6 +1822,7 @@ impl App {
 		//再構築で選択行が消えるとrow-selectedが同期再発火する。
 		//borrow_mut保持中にハンドラがborrowするとpanicがCフレームを貫通するので弾く
 		self.left_rebuilding.set(true);
+		let mut selected_row = None;
 		for child in self.left_list.children() {
 			self.left_list.remove(&child);
 		}
@@ -1852,6 +1853,9 @@ impl App {
 					row.set_data("room-id", dm.room_id);
 					row.set_data("title", self.display_name(dm.user_id));
 				}
+				if self.current_room_id == Some(dm.room_id) {
+					selected_row = Some(row.clone());
+				}
 				self.left_list.add(&row);
 			}
 		} else {
@@ -1881,10 +1885,18 @@ impl App {
 					row.set_data("room-id", room.id);
 					row.set_data("title", room.name.clone());
 				}
+				if self.current_room_id == Some(room.id) {
+					selected_row = Some(row.clone());
+				}
 				self.left_list.add(&row);
 			}
 		}
 		self.left_list.show_all();
+		//再構築で消えた選択状態を戻す。left_rebuildingが立っている間は
+		//row-selectedハンドラが弾くので、部屋を開き直すことはない
+		if let Some(row) = selected_row.as_ref() {
+			self.left_list.select_row(Some(row));
+		}
 		self.left_rebuilding.set(false);
 	}
 
@@ -2978,6 +2990,8 @@ fn build_ui_and_run(
 		#group-bar { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
 		#chat-title { font-weight: bold; font-size: 14pt; }\n\
 		#left-header { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
+		#left-list row:selected { background: #BFE3F2; color: #000; box-shadow: inset 4px 0 #1E88C7; }\n\
+		#left-list row:selected label { color: #000; font-weight: bold; }\n\
 		#message-row-editing { background: #FFF8DC; }\n",
 	);
 	if let Some(screen) = gdk::Screen::default() {
@@ -3051,6 +3065,7 @@ fn build_ui_and_run(
 	let left_scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
 	left_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 	let left_list = gtk::ListBox::new();
+	left_list.set_widget_name("left-list");
 	left_scroll.add(&left_list);
 	left_box.pack_start(&left_scroll, true, true, 0);
 	paned.pack1(&left_box, false, false);
