@@ -209,11 +209,15 @@ jobs:
           curl -Ls https://micro.mamba.pm/api/micromamba/osx-arm64/latest \
             | tar -xvj -C "$HOME/micromamba" bin/micromamba
           export MAMBA_ROOT_PREFIX="$HOME/micromamba"
+          # libintl-develは明示する。glibの.pcが-lintlを要求するが、
+          # libintl(ランタイム)だけでは版付きdylibしか入らず
+          # libintl.dylib(リンク名)が無くてldが落ちるため
           CONDA_SUBDIR=osx-64 "$HOME/micromamba/bin/micromamba" create -y \
             -p "$PWD/.conda-x86_64" -c conda-forge --platform osx-64 \
-            gtk3 "openssl=3" pkg-config librsvg \
+            gtk3 "openssl=3" pkg-config librsvg libintl-devel \
             adwaita-icon-theme hicolor-icon-theme ca-certificates
-          ls .conda-x86_64/lib/libgtk-3.dylib .conda-x86_64/lib/libssl.dylib
+          ls .conda-x86_64/lib/libgtk-3.dylib .conda-x86_64/lib/libssl.dylib \
+            .conda-x86_64/lib/libintl.dylib
 
       - name: 依存を入れる (Windows / MSYS2 UCRT64)
         if: runner.os == 'Windows'
