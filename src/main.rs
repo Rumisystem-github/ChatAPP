@@ -2809,6 +2809,27 @@ fn setup_bundled_runtime(config: &Config) {
 		&root.join("share").join("glib-2.0").join("schemas"),
 	);
 	set_if_unset("GTK_PATH", &root.join("lib").join("gtk-3.0"));
+	//macOSでは同梱のquartz IMモジュールでOS標準IMEへ橋渡しする。
+	//ロケール判定任せだと選ばれない環境があり得るため、
+	//未設定なら明示する (利用者が設定済みならそちらを優先)
+	#[cfg(target_os = "macos")]
+	if std::env::var_os("GTK_IM_MODULE").is_none()
+		&& root
+			.join("lib")
+			.join("gtk-3.0")
+			.join("3.0.0")
+			.join("immodules")
+			.join("im-quartz.so")
+			.is_file()
+		&& root
+			.join("lib")
+			.join("gtk-3.0")
+			.join("3.0.0")
+			.join("immodules.cache")
+			.is_file()
+	{
+		std::env::set_var("GTK_IM_MODULE", "quartz");
+	}
 	set_if_unset(
 		"GIO_EXTRA_MODULES",
 		&root.join("lib").join("gio").join("modules"),

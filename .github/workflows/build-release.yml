@@ -566,11 +566,24 @@ jobs:
               cp "$x86_file" "dist/${dist}/lib/${rel}"
             fi
           done < /tmp/all_files.txt
-          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
-          find "dist/${dist}/lib" -name '*.cache' \
-            -exec sed -i '' \
-              -e "s|${arm_prefix}/lib|@EXE_DIR@/lib|g" \
-              -e "s|${x86_prefix}/lib|@EXE_DIR@/lib|g" {} +
+          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える。
+          # immodules.cacheはHomebrewのCellar配下
+          # (/opt/homebrew/Cellar/gtk+3/<版>/lib/...)を指すため、
+          # prefix単純置換では残ってしまう。配布先にそのパスは無く、
+          # im-quartz.soが読み込めずIMEが動かなくなるので、
+          # lib/gtk-3.0・lib/gdk-pixbuf-2.0・share/localeより前を
+          # まとめて@EXE_DIR@に正規化する
+          DIST_DIR="dist/${dist}" python3 - <<'PY'
+          import os, pathlib, re
+          lib = pathlib.Path(os.environ["DIST_DIR"]) / "lib"
+          for cache in lib.rglob("*.cache"):
+              text = cache.read_text(errors="ignore")
+              text = re.sub(r'/[^\s":]*/lib/(gtk-3\.0|gdk-pixbuf-2\.0)/',
+                            r'@EXE_DIR@/lib/\1/', text)
+              text = re.sub(r'/[^\s":]*/share/locale',
+                            '@EXE_DIR@/share/locale', text)
+              cache.write_text(text)
+          PY
           echo "本体のアーキテクチャ: $(lipo -info "dist/${dist}/rumichat")"
           # 参照検証: 全Mach-Oについて、archごとに
           # @executable_path/../Resources/lib/... の参照先が存在し、
@@ -620,8 +633,23 @@ jobs:
                         "gtk-3.0/3.0.0/immodules.cache"):
               cache_path = os.path.join(lib, cache)
               if not os.path.isfile(cache_path):
+                  errors.append(f"{cache}: キャッシュが無い")
                   continue
               text = open(cache_path, errors="ignore").read()
+              # ビルド環境の絶対パスが残っていると配布先で
+              # モジュールを読めない (im-quartz.soが読めずIMEが
+              # 動かなかった原因)。引用符内の絶対パスは全部落とす。
+              # ただしloaders.cacheのマジックパターン"/* XPM */"や
+              # "/*"はパスではないので除く (空白なし・スラッシュ
+              # 2個以上・/*始まりでないものだけをパスとみなす)
+              for absolute in re.findall(r'\"(/[^\"\s]+/[^\"\s]*)\"', text):
+                  if absolute.startswith("/*"):
+                      continue
+                  errors.append(f"{cache}: 絶対パスが残っている {absolute}")
+              if cache.endswith("immodules.cache"):
+                  quartz = "@EXE_DIR@/lib/gtk-3.0/3.0.0/immodules/im-quartz.so"
+                  if quartz not in text or '\"quartz\"' not in text:
+                      errors.append(f"{cache}: quartz IMモジュールの登録が無い")
               for rel in re.findall(r"@EXE_DIR@/lib/([^\"]+\.(?:so|dylib))", text):
                   dest = os.path.join(lib, rel)
                   if not os.path.isfile(dest):
