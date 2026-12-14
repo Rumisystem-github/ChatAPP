@@ -8,7 +8,7 @@ mod rsdf;
 use gtk::prelude::*;
 use net::{Auth, Config, StreamMessage};
 use rsdf::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
@@ -135,6 +135,8 @@ struct App {
 	editing_original_text: String,
 	editing_saved_draft: String,
 	profile_map: HashMap<i64, Profile>,
+	//左一覧再構築中のrow-selected再入を弾くためのフラグ(Appのborrow外で読める形)
+	left_rebuilding: Rc<Cell<bool>>,
 	job_sender: Sender<Job>,
 }
 
@@ -1467,6 +1469,9 @@ fn flush_pending_event_list(app: &SharedApp) {
 //---------- 左一覧・グループバー ----------
 impl App {
 	fn rebuild_left_list(&self) {
+		//再構築で選択行が消えるとrow-selectedが同期再発火する。
+		//borrow_mut保持中にハンドラがborrowするとpanicがCフレームを貫通するので弾く
+		self.left_rebuilding.set(true);
 		for child in self.left_list.children() {
 			self.left_list.remove(&child);
 		}
@@ -1530,6 +1535,7 @@ impl App {
 			}
 		}
 		self.left_list.show_all();
+		self.left_rebuilding.set(false);
 	}
 
 	fn rebuild_group_bar(&self, app: &SharedApp) {
@@ -1546,7 +1552,9 @@ impl App {
 		home_button.set_tooltip_text(Some("ホーム"));
 		let app_home = app.clone();
 		home_button.connect_clicked(move |_| {
-			select_home(&app_home);
+			//クリック処理中にボタン自身を破棄するとGTK内部が解放済みウィジェットを触る
+			let app_home = app_home.clone();
+			glib::idle_add_local_once(move || select_home(&app_home));
 		});
 		self.group_bar.pack_start(&home_button, false, false, 0);
 		for group in &self.group_list_data {
@@ -1570,7 +1578,8 @@ impl App {
 			let group_id = group.id;
 			let app_group = app.clone();
 			button.connect_clicked(move |_| {
-				select_group(&app_group, group_id);
+				let app_group = app_group.clone();
+				glib::idle_add_local_once(move || select_group(&app_group, group_id));
 			});
 			self.group_bar.pack_start(&button, false, false, 0);
 		}
@@ -2503,6 +2512,7 @@ fn build_ui_and_run(
 		editing_original_text: String::new(),
 		editing_saved_draft: String::new(),
 		profile_map: HashMap::new(),
+		left_rebuilding: Rc::new(Cell::new(false)),
 		job_sender,
 	}));
 
@@ -2524,7 +2534,11 @@ fn build_ui_and_run(
 	let app_settings = app.clone();
 	settings_button.connect_clicked(move |_| show_settings(&app_settings));
 	let app_left = app.clone();
+	let left_rebuilding = app.borrow().left_rebuilding.clone();
 	left_list.connect_row_selected(move |_, row| {
+		if left_rebuilding.get() {
+			return;
+		}
 		if let Some(row) = row {
 			let (room_id, title) = unsafe {
 				(
@@ -2535,7 +2549,12 @@ fn build_ui_and_run(
 			};
 			if let (Some(room_id), Some(title)) = (room_id, title) {
 				if app_left.borrow().current_room_id != Some(room_id) {
-					open_room(&app_left, room_id, &title);
+					//ボタン押下処理中に選択行を破棄するとGTK内部が
+					//解放済み行を触ってcritical/セグフォになるためidleへ逃がす
+					let app_left = app_left.clone();
+					glib::idle_add_local_once(move || {
+						open_room(&app_left, room_id, &title);
+					});
 				}
 			}
 		}
