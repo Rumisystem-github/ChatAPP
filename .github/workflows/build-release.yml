@@ -179,6 +179,15 @@ jobs:
           restore-keys: |
             brew-${{ matrix.name }}-
 
+      - name: condaキャッシュ (macOS x86_64依存)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/micromamba/pkgs
+          key: conda-osx-64-${{ hashFiles('.github/workflows/build-release.yml') }}
+          restore-keys: |
+            conda-osx-64-
+
       - name: 依存を入れる (macOS / arm64 + x86_64)
         if: runner.os == 'macOS'
         shell: bash
@@ -190,16 +199,21 @@ jobs:
           # arm64用 (/opt/homebrew)
           # shellcheck disable=SC2086
           /opt/homebrew/bin/brew install $formulae
-          # x86_64用はRosetta経由のIntel用Homebrew (/usr/local) で用意する。
-          # Intel向けボトルが無い分はソースビルドになるが、
-          # Intelランナーではなくarm64ランナーの速さで回す
-          softwareupdate --install-rosetta --agree-to-license || true
-          if [ ! -x /usr/local/bin/brew ]; then
-            NONINTERACTIVE=1 arch -x86_64 /bin/bash -c \
-              "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-          fi
-          # shellcheck disable=SC2086
-          arch -x86_64 /usr/local/bin/brew install $formulae
+          # x86_64用依存はconda-forgeのosx-64パッケージで用意する。
+          # 新しいmacOSではIntel用Homebrewが導入できず
+          # ("Homebrew on macOS is only supported on Apple Silicon processors!")、
+          # Intelランナーはボトル無しで全ソースビルドになり遅すぎるため。
+          # micromamba(arm64版)でosx-64環境を作り、依存だけ取り出す
+          # (x86_64バイナリは実行せず、ヘッダとdylibだけ使う)
+          mkdir -p "$HOME/micromamba/bin"
+          curl -Ls https://micro.mamba.pm/api/micromamba/osx-arm64/latest \
+            | tar -xvj -C "$HOME/micromamba" bin/micromamba
+          export MAMBA_ROOT_PREFIX="$HOME/micromamba"
+          CONDA_SUBDIR=osx-64 "$HOME/micromamba/bin/micromamba" create -y \
+            -p "$PWD/.conda-x86_64" -c conda-forge --platform osx-64 \
+            gtk3 "openssl=3" pkg-config librsvg \
+            adwaita-icon-theme hicolor-icon-theme ca-certificates
+          ls .conda-x86_64/lib/libgtk-3.dylib .conda-x86_64/lib/libssl.dylib
 
       - name: 依存を入れる (Windows / MSYS2 UCRT64)
         if: runner.os == 'Windows'
@@ -295,14 +309,15 @@ jobs:
           OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
           OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
             cargo build --release --locked --target aarch64-apple-darwin
-          # ---- x86_64 (依存はRosetta経由Intel Homebrewのもの) ----
-          openssl_prefix="$(arch -x86_64 /usr/local/bin/brew --prefix openssl@3)"
-          gtk_prefix="$(arch -x86_64 /usr/local/bin/brew --prefix gtk+3)"
+          # ---- x86_64 (依存はconda-forge osx-64環境のもの) ----
+          # pkg-config自体はarm64版を使い、.pcはx86_64環境のものを読む
+          conda_prefix="$PWD/.conda-x86_64"
           PKG_CONFIG_ALLOW_CROSS=1 \
-          PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig" \
-          OPENSSL_DIR="${openssl_prefix}" \
-          OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
-          OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
+          PKG_CONFIG=/opt/homebrew/bin/pkg-config \
+          PKG_CONFIG_PATH="${conda_prefix}/lib/pkgconfig:${conda_prefix}/share/pkgconfig" \
+          OPENSSL_DIR="${conda_prefix}" \
+          OPENSSL_LIB_DIR="${conda_prefix}/lib" \
+          OPENSSL_INCLUDE_DIR="${conda_prefix}/include" \
           CC_x86_64_apple_darwin="clang -arch x86_64" \
           CXX_x86_64_apple_darwin="clang++ -arch x86_64" \
             cargo build --release --locked --target x86_64-apple-darwin
@@ -368,7 +383,7 @@ jobs:
           set -euo pipefail
           dist="rumichat-${TAG}-macos-universal"
           arm_prefix="$(/opt/homebrew/bin/brew --prefix)"
-          x86_prefix="$(arch -x86_64 /usr/local/bin/brew --prefix)"
+          x86_prefix="$PWD/.conda-x86_64"
           mkdir -p "dist/${dist}/lib" "dist/${dist}/share"
           cp icon.png README.md LICENSE "dist/${dist}/"
 
@@ -377,8 +392,8 @@ jobs:
           # install_nameは両archとも @executable_path/lib/... に揃うため、
           # 後でlipo結合しても参照はそのまま使える
           stage_arch() {
-            # $1=arch名 $2=brewの呼び方(配列代わりに文字列) $3=バイナリのパス
-            local arch_name="$1" brew_cmd="$2" binary="$3"
+            # $1=arch名 $2=依存のprefix $3=バイナリのパス
+            local arch_name="$1" dep_prefix="$2" binary="$3"
             local stage="stage_${arch_name}"
             mkdir -p "${stage}/lib"
             cp "${binary}" "${stage}/rumichat"
@@ -386,9 +401,9 @@ jobs:
             # (gioモジュールはglib-networking等が無いと存在しない)
             local module_dir
             for module_dir in \
-              "$($brew_cmd --prefix gdk-pixbuf 2>/dev/null)/lib/gdk-pixbuf-2.0" \
-              "$($brew_cmd --prefix gtk+3 2>/dev/null)/lib/gtk-3.0" \
-              "$($brew_cmd --prefix glib 2>/dev/null)/lib/gio"; do
+              "${dep_prefix}/lib/gdk-pixbuf-2.0" \
+              "${dep_prefix}/lib/gtk-3.0" \
+              "${dep_prefix}/lib/gio"; do
               if [ -d "$module_dir" ]; then
                 cp -RL "$module_dir" "${stage}/lib/"
               else
@@ -402,7 +417,7 @@ jobs:
             # dlopenされるモジュール(.so)の依存も漏らさないよう全部渡す。
             # -odはdest-dirの中身を全消去するため使わない
             # (先にコピーしたモジュールまで消えてchmodで落ちる)
-            local bundle_args=(-of -cd -b -d "${stage}/lib" -p '@executable_path/lib/')
+            local bundle_args=(-of -cd -b -d "${stage}/lib" -p '@executable_path/lib/' -s "${dep_prefix}/lib")
             bundle_args+=(-x "${stage}/rumichat")
             local module
             while IFS= read -r module; do
@@ -410,9 +425,9 @@ jobs:
             done < <(find "${stage}/lib" -type f -name '*.so' | sort)
             /opt/homebrew/bin/dylibbundler "${bundle_args[@]}"
           }
-          stage_arch arm64 "/opt/homebrew/bin/brew" \
+          stage_arch arm64 "/opt/homebrew" \
             target/aarch64-apple-darwin/release/rumichat
-          stage_arch x86_64 "arch -x86_64 /usr/local/bin/brew" \
+          stage_arch x86_64 "$x86_prefix" \
             target/x86_64-apple-darwin/release/rumichat
 
           # ---- Fatバイナリ化 (本体 + lib配下のMach-O全部) ----
