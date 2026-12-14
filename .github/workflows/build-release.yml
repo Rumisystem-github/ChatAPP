@@ -638,8 +638,13 @@ jobs:
               text = open(cache_path, errors="ignore").read()
               # ビルド環境の絶対パスが残っていると配布先で
               # モジュールを読めない (im-quartz.soが読めずIMEが
-              # 動かなかった原因)。引用符内の絶対パスは全部落とす
-              for absolute in re.findall(r'\"(/[^\"]+)\"', text):
+              # 動かなかった原因)。引用符内の絶対パスは全部落とす。
+              # ただしloaders.cacheのマジックパターン"/* XPM */"や
+              # "/*"はパスではないので除く (空白なし・スラッシュ
+              # 2個以上・/*始まりでないものだけをパスとみなす)
+              for absolute in re.findall(r'\"(/[^\"\s]+/[^\"\s]*)\"', text):
+                  if absolute.startswith("/*"):
+                      continue
                   errors.append(f"{cache}: 絶対パスが残っている {absolute}")
               if cache.endswith("immodules.cache"):
                   quartz = "@EXE_DIR@/lib/gtk-3.0/3.0.0/immodules/im-quartz.so"
