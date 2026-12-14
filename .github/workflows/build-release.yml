@@ -492,6 +492,7 @@ jobs:
             # 参照する.so名と合わないため、そのままではIntel Macで
             # SVGが読めず、librsvgも同梱対象から漏れる
             local svg_loader_dir="${stage}/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+            # ローダーのinstall_name (id) にビルド環境のパスが残るため書き換える
             if [ -f "${svg_loader_dir}/libpixbufloader_svg.dylib" ]; then
               if [ -f "${svg_loader_dir}/libpixbufloader_svg.so" ]; then
                 rm "${svg_loader_dir}/libpixbufloader_svg.dylib"
@@ -499,6 +500,12 @@ jobs:
                 mv "${svg_loader_dir}/libpixbufloader_svg.dylib" \
                   "${svg_loader_dir}/libpixbufloader_svg.so"
               fi
+            fi
+            if [ -f "${svg_loader_dir}/libpixbufloader_svg.so" ]; then
+              chmod u+w "${svg_loader_dir}/libpixbufloader_svg.so"
+              install_name_tool -id \
+                '@executable_path/../Resources/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so' \
+                "${svg_loader_dir}/libpixbufloader_svg.so" 2>/dev/null || true
             fi
             # 壊れたシンボリックリンクは同梱前に除く
             find "${stage}" -type l ! -exec test -e {} \; -delete
@@ -615,7 +622,7 @@ jobs:
               if not os.path.isfile(cache_path):
                   continue
               text = open(cache_path, errors="ignore").read()
-              for rel in re.findall(r"@EXE_DIR@/lib/([^\"]+)", text):
+              for rel in re.findall(r"@EXE_DIR@/lib/([^\"]+\.(?:so|dylib))", text):
                   dest = os.path.join(lib, rel)
                   if not os.path.isfile(dest):
                       errors.append(f"{cache}: 参照先が無い {rel}")
