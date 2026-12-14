@@ -169,6 +169,11 @@ struct App {
 	//発火するとborrow保持中のAppをborrow_mutしてpanicがCフレームを貫通する。
 	//borrow外で読める形にする
 	modal_depth: Rc<Cell<i32>>,
+	//選択可能ラベルをクリックしたイベント(時刻, ルート座標x, y)。
+	//window側の選択解除で、クリックしたラベル自身の選択を消さないための目印。
+	//イベントのwindowはラベル内部の選択用windowでlabel.window()と一致しないため、
+	//windowの比較ではクリック先を判定できない。borrow外で読める形にする
+	selection_label_press: Rc<Cell<(u32, i32, i32)>>,
 	job_sender: Sender<Job>,
 }
 
@@ -841,10 +846,18 @@ fn clear_label_selection(label: &gtk::Label) {
 
 //選択可能にして、フォーカスが外れたら選択を解除する。
 //他の場所をクリックしたときに選択が残らないようにするため
-fn make_label_selectable(label: &gtk::Label) {
+fn make_label_selectable(label: &gtk::Label, app: &SharedApp) {
 	label.set_selectable(true);
 	label.connect_focus_out_event(|label, _| {
 		clear_label_selection(label);
+		glib::Propagation::Proceed
+	});
+	//クリックしたことを記録する。window側の選択解除がこのイベントだけ素通しし、
+	//ダブルクリックの単語選択・トリプルクリックの行選択を消さないようにするため
+	let selection_label_press = app.borrow().selection_label_press.clone();
+	label.connect_button_press_event(move |_, event| {
+		let (root_x, root_y) = event.root_coords().unwrap_or((0.0, 0.0));
+		selection_label_press.set((event.time(), root_x as i32, root_y as i32));
 		glib::Propagation::Proceed
 	});
 }
@@ -874,7 +887,7 @@ fn make_message_row(
 	separator.set_halign(gtk::Align::Center);
 	separator.set_margin_top(7);
 	separator.set_margin_bottom(7);
-	make_label_selectable(&separator);
+	make_label_selectable(&separator, app);
 	//show_allで勝手に表示されないようにする
 	separator.set_no_show_all(true);
 	separator.hide();
@@ -883,12 +896,12 @@ fn make_message_row(
 	let head = gtk::Label::new(Some(&head_text));
 	head.set_halign(gtk::Align::Start);
 	head.set_ellipsize(pango::EllipsizeMode::End);
-	make_label_selectable(&head);
+	make_label_selectable(&head, app);
 	let body = gtk::Label::new(None);
 	body.set_line_wrap(true);
 	//空白の無い長文・長いURLでも途中で折り返す
 	body.set_line_wrap_mode(pango::WrapMode::WordChar);
-	make_label_selectable(&body);
+	make_label_selectable(&body, app);
 	body.set_markup(&build_message_markup(text));
 	body.set_halign(gtk::Align::Start);
 	let window_weak = app.borrow().window.downgrade();
@@ -3225,19 +3238,23 @@ fn build_ui_and_run(
 		pending_scroll_restore: Rc::new(Cell::new(None)),
 		inserting_older: false,
 		modal_depth: Rc::new(Cell::new(0)),
+		selection_label_press: Rc::new(Cell::new((0, 0, 0))),
 		job_sender,
 	}));
 
 	//シグナル接続
 	//他の場所をクリックしたら文字選択を解除する。
-	//クリック先のラベル自身の選択は残す(選択開始を邪魔しないため)
+	//選択可能ラベル自身のクリックは素通しする(ダブルクリックの単語選択や
+	//トリプルクリックの行選択はbutton-pressの時点で決まるので、ここで消すと
+	//選択できなくなる。クリック先判定はmake_label_selectable側の記録を使う)
 	let app_clear_selection = app.clone();
 	window.connect_button_press_event(move |_, event| {
 		if let Ok(borrowed) = app_clear_selection.try_borrow() {
-			let event_window = event.window();
-			for row in &borrowed.rows {
-				for label in [&row.separator, &row.head, &row.body] {
-					if label.window() != event_window {
+			let (root_x, root_y) = event.root_coords().unwrap_or((0.0, 0.0));
+			let press = (event.time(), root_x as i32, root_y as i32);
+			if borrowed.selection_label_press.get() != press {
+				for row in &borrowed.rows {
+					for label in [&row.separator, &row.head, &row.body] {
 						clear_label_selection(label);
 					}
 				}
