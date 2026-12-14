@@ -573,10 +573,17 @@ jobs:
           # im-quartz.soが読み込めずIMEが動かなくなるので、
           # lib/gtk-3.0・lib/gdk-pixbuf-2.0・share/localeより前を
           # まとめて@EXE_DIR@に正規化する
-          find "dist/${dist}/lib" -name '*.cache' \
-            -exec sed -i '' -E \
-              -e 's|/[^[:space:]":]*/lib/(gtk-3\.0|gdk-pixbuf-2\.0)/|@EXE_DIR@/lib/\1/|g' \
-              -e 's|/[^[:space:]":]*/share/locale|@EXE_DIR@/share/locale|g' {} +
+          DIST_DIR="dist/${dist}" python3 - <<'PY'
+          import os, pathlib, re
+          lib = pathlib.Path(os.environ["DIST_DIR"]) / "lib"
+          for cache in lib.rglob("*.cache"):
+              text = cache.read_text(errors="ignore")
+              text = re.sub(r'/[^\s":]*/lib/(gtk-3\.0|gdk-pixbuf-2\.0)/',
+                            r'@EXE_DIR@/lib/\1/', text)
+              text = re.sub(r'/[^\s":]*/share/locale',
+                            '@EXE_DIR@/share/locale', text)
+              cache.write_text(text)
+          PY
           echo "本体のアーキテクチャ: $(lipo -info "dist/${dist}/rumichat")"
           # 参照検証: 全Mach-Oについて、archごとに
           # @executable_path/../Resources/lib/... の参照先が存在し、
