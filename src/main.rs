@@ -16,6 +16,9 @@ use std::time::Duration;
 
 type ApiResult = Result<Value, String>;
 
+//履歴の1回分の取得件数(初期・過去読み込み共通)
+const HISTORY_LIMIT: usize = 50;
+
 enum Job {
 	DmList(ApiResult),
 	GroupList(ApiResult),
@@ -139,6 +142,11 @@ struct App {
 	profile_map: HashMap<i64, Profile>,
 	//左一覧再構築中のrow-selected再入を弾くためのフラグ(Appのborrow外で読める形)
 	left_rebuilding: Rc<Cell<bool>>,
+	//過去履歴を上へ挿入したときのスクロール位置保持用(旧upper, 旧value)。
+	//size-allocateで増えた分だけvalueをずらす。borrow外で読める形にする
+	pending_scroll_restore: Rc<Cell<Option<(f64, f64)>>>,
+	//過去履歴の挿入中は下端追従を止める
+	inserting_older: bool,
 	job_sender: Sender<Job>,
 }
 
@@ -936,7 +944,8 @@ fn insert_row_sorted(app: &SharedApp, new_row: MessageRow) {
 		borrowed.rows.insert(position, new_row);
 		recompute_date_separators(&borrowed);
 	}
-	if near_bottom {
+	//過去履歴の上挿入中は下端へ寄せず、スクロール位置保持に任せる
+	if near_bottom && app.borrow().inserting_older == false {
 		scroll_to_bottom(app);
 	}
 }
@@ -954,6 +963,7 @@ fn clear_message_list(app: &mut App) {
 	app.dummy_list.clear();
 	app.oldest_message_id = None;
 	app.no_older = false;
+	app.pending_scroll_restore.set(None);
 }
 
 //履歴・単体取得のメッセージ1件を入れる。入れたらtrue
@@ -1159,7 +1169,12 @@ fn load_history(app: &SharedApp, initial: bool) {
 		(room_id, borrowed.room_generation, borrowed.oldest_message_id)
 	};
 	spawn_job(app, move |config, auth| {
-		let mut path = format!("/api/room/{}/message?LIMIT=100&ORDER=ASC", room_id);
+		//最新側から取る。初期は最新50件、過去読み込みはBEFORE_IDより古い50件。
+		//どちらも新しい順で返るので、表示側でID順に並べて古い順にする
+		let mut path = format!(
+			"/api/room/{}/message?LIMIT={}&ORDER=DESC",
+			room_id, HISTORY_LIMIT
+		);
 		if initial == false {
 			if let Some(before_id) = before_id {
 				path.push_str(&format!("&BEFORE_ID={}", before_id));
@@ -2018,13 +2033,22 @@ fn handle_job(app: &SharedApp, job: Job) {
 			}
 			match result {
 				Ok(root) => {
+					//過去読み込みは上へ挿入するので、挿入前のスクロール位置を
+					//覚えておき、size-allocateで増えた分だけずらして見た目を保つ
+					let mut scroll_before = None;
+					if initial == false {
+						let mut borrowed = app.borrow_mut();
+						let adjustment = borrowed.msg_scroll.vadjustment();
+						scroll_before = Some((adjustment.upper(), adjustment.value()));
+						borrowed.inserting_older = true;
+					}
+					let mut received_count = 0;
 					let mut inserted_count = 0;
-					let mut first_id = None;
 					if let Some(array) = root.get("LIST").and_then(|v| v.as_array()) {
+						received_count = array.len();
+						//新しい順で返る。insert_message_valueがID順の位置へ入れるので
+						//表示は古い順(上から下へ時系列)になる
 						for item in array {
-							if first_id.is_none() {
-								first_id = value_i64(item.get("ID"));
-							}
 							if insert_message_value(app, item) {
 								inserted_count += 1;
 							}
@@ -2032,14 +2056,21 @@ fn handle_job(app: &SharedApp, job: Job) {
 					}
 					{
 						let mut borrowed = app.borrow_mut();
-						if let Some(first_id) = first_id {
-							borrowed.oldest_message_id = Some(match borrowed.oldest_message_id {
-								Some(oldest) => oldest.min(first_id),
-								None => first_id,
-							});
-						}
-						if initial == false && inserted_count == 0 {
-							borrowed.no_older = true;
+						//一番古い表示中メッセージを次回のBEFORE_IDにする。
+						//再接続後の取り直しで既表示分があってもずれない
+						borrowed.oldest_message_id = borrowed
+							.rows
+							.iter()
+							.filter(|r| r.dummy_token == 0)
+							.map(|r| r.message_id)
+							.min();
+						//50件未満しか返らなければ、それより古いものは無い
+						borrowed.no_older = received_count < HISTORY_LIMIT;
+						borrowed.inserting_older = false;
+						if inserted_count > 0 {
+							if let Some(scroll_before) = scroll_before {
+								borrowed.pending_scroll_restore.set(Some(scroll_before));
+							}
 						}
 						borrowed.loading_initial = false;
 					}
@@ -2049,7 +2080,13 @@ fn handle_job(app: &SharedApp, job: Job) {
 					}
 				}
 				Err(detail) => {
-					app.borrow_mut().loading_initial = false;
+					let mut borrowed = app.borrow_mut();
+					borrowed.loading_initial = false;
+					//スクロールで繰り返し出さないよう、失敗したら過去読み込みを止める
+					if initial == false {
+						borrowed.no_older = true;
+					}
+					drop(borrowed);
 					show_error(&app.borrow(), &detail);
 				}
 			}
@@ -2717,6 +2754,8 @@ fn build_ui_and_run(
 		editing_saved_draft: String::new(),
 		profile_map: HashMap::new(),
 		left_rebuilding: Rc::new(Cell::new(false)),
+		pending_scroll_restore: Rc::new(Cell::new(None)),
+		inserting_older: false,
 		job_sender,
 	}));
 
@@ -2767,6 +2806,18 @@ fn build_ui_and_run(
 	home_dm_button.connect_clicked(move |_| open_dm_by_uid(&app_dm_open));
 	let app_dm_entry = app.clone();
 	home_dm_entry.connect_activate(move |_| open_dm_by_uid(&app_dm_entry));
+	//過去履歴を上へ挿入したら、増えた高さの分だけスクロール位置をずらして
+	//見ている場所が飛ばないようにする
+	{
+		let pending = app.borrow().pending_scroll_restore.clone();
+		let msg_scroll = msg_scroll.clone();
+		app.borrow().msg_list.connect_size_allocate(move |_, _| {
+			if let Some((old_upper, old_value)) = pending.take() {
+				let adjustment = msg_scroll.vadjustment();
+				adjustment.set_value(old_value + (adjustment.upper() - old_upper));
+			}
+		});
+	}
 	//上端近くで過去履歴を読む
 	let app_scroll = app.clone();
 	{ let adjustment = msg_scroll.vadjustment();
@@ -2826,8 +2877,7 @@ fn build_ui_and_run(
 					refresh_dm_list(&app_poll);
 					refresh_group_list(&app_poll);
 					if app_poll.borrow().current_room_id.is_some() {
-						//切断中の新着を取り直す
-						app_poll.borrow_mut().oldest_message_id = None;
+						//切断中の新着を取り直す(oldestは表示中のまま保持する)
 						load_history(&app_poll, true);
 					}
 				}
