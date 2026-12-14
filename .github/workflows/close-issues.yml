@@ -1,0 +1,76 @@
+name: issueを自動で閉じる
+
+#GitHubの自動クローズ(close/fix/resolve #番号)はデフォルトブランチ(master)への
+#マージ時のみ発動し、develop向けPRでは無視される。そのためdevelop向けPRが
+#マージされたら、本文のキーワードを拾ってissueを閉じる。
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - develop
+
+permissions:
+  issues: write
+  pull-requests: read
+
+jobs:
+  close:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: 本文のclose/fix/resolveでissueを閉じる
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          body = os.environ.get("PR_BODY") or ""
+          repo = os.environ["REPO"]
+          pr_number = os.environ["PR_NUMBER"]
+          pattern = r"\b(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s+#(\d+)\b"
+          issue_number_list = []
+          for match in re.finditer(pattern, body, re.IGNORECASE):
+              number = match.group(1)
+              if number not in issue_number_list:
+                  issue_number_list.append(number)
+          if len(issue_number_list) == 0:
+              print("閉じるissueは無い")
+              sys.exit(0)
+          failed = False
+          for number in issue_number_list:
+              result = subprocess.run(
+                  ["gh", "api", "repos/" + repo + "/issues/" + number,
+                   "--jq", ".state + \" \" + (if .pull_request then \"pr\" else \"issue\" end)"],
+                  capture_output=True, text=True)
+              if result.returncode != 0:
+                  print("#" + number + " の取得に失敗: " + result.stderr.strip())
+                  failed = True
+                  continue
+              state, kind = result.stdout.strip().split()
+              if kind == "pr":
+                  print("#" + number + " はPRのため飛ばす")
+                  continue
+              if state == "closed":
+                  print("#" + number + " は既に閉じている")
+                  continue
+              result = subprocess.run(
+                  ["gh", "issue", "close", number, "--repo", repo,
+                   "--comment", "PR #" + pr_number + " がdevelopへマージされたため閉じます。"],
+                  capture_output=True, text=True)
+              if result.returncode != 0:
+                  print("#" + number + " を閉じるのに失敗: " + result.stderr.strip())
+                  failed = True
+              else:
+                  print("#" + number + " を閉じた")
+          if failed:
+              sys.exit(1)
+          PY
