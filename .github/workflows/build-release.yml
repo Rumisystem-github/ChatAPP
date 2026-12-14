@@ -1,0 +1,904 @@
+# master / develop への push と develop 向けPRで
+# Linux / macOS / Windows 向けにビルドする。
+# リリース発行はpush時のみで、develop は「バージョン+コミットID」の
+# PreRelease、master は「バージョン」のLatestリリースを発行する。
+# PRではビルドと成果物のアップロードだけ行う。
+# 配布形式は Linux / Windows が tar.zst、macOS が dmg (.app入り)。
+# masterで同バージョンのタグが既にあれば何もしない(ビルドもしない)。
+name: build-release
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+  pull_request:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+
+# リリース発行の競合を避けるため、pushは同じブランチの実行を直列化する。
+# PRは古い実行を止めて最新だけ回す
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      should_build: ${{ steps.plan.outputs.should_build }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      make_latest: ${{ steps.plan.outputs.make_latest }}
+    steps:
+      # このリポジトリはSHA-256形式で、actions/checkout(git)が
+      # "mismatched algorithms: client sha1; server sha256" で失敗するため、
+      # GitHub APIのtarballでソースを取得する
+      - name: ソースを取得 (API tarball)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
+
+      - name: バージョンとタグを決める
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Cargo.tomlのバージョンが不正です: $version"
+            exit 1
+          fi
+
+          branch="${GITHUB_REF_NAME}"
+          short_sha="${GITHUB_SHA:0:7}"
+          should_build=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # PRではリリースを発行しない。タグは成果物名に使うだけなので、
+            # 既存タグと衝突しないPR番号入りの名前にする
+            tag="v${version}-pr${PR_NUMBER}-${short_sha}"
+            prerelease=true
+            make_latest=false
+          elif [ "$branch" = "develop" ]; then
+            tag="v${version}-${short_sha}"
+            prerelease=true
+            make_latest=false
+          elif [ "$branch" = "master" ]; then
+            tag="v${version}"
+            prerelease=false
+            make_latest=true
+          else
+            echo "::error::対象外のブランチです: $branch"
+            exit 1
+          fi
+
+          # 既存タグの確認(API経由。gitはSHA-256リポジトリを扱えない)。
+          # PRではタグを作らないため確認しない
+          tagged_sha=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "PRのためタグ確認は行いません"
+          elif ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>tag-err.txt)"; then
+            object_type="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+            tagged_sha="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+            if [ "$object_type" = "tag" ]; then
+              # 注釈付きタグはコミットまで辿る
+              tagged_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tagged_sha}" --jq '.object.sha')"
+            fi
+          elif grep -q 'HTTP 404' tag-err.txt; then
+            tagged_sha=""
+          else
+            cat tag-err.txt >&2
+            exit 1
+          fi
+
+          if [ -n "$tagged_sha" ]; then
+            if [ "$branch" = "master" ]; then
+              # 同バージョン登録済みなので何もしない
+              echo "タグ ${tag} が既にあるため、ビルドもリリースも行いません"
+              should_build=false
+            else
+              # developの再実行(同一コミット)なら既存リリースを更新する。
+              # 別コミットを指していたら短縮IDの衝突なので止める
+              if [ "$tagged_sha" != "$GITHUB_SHA" ]; then
+                echo "::error::タグ ${tag} が別コミット ${tagged_sha} を指しています"
+                exit 1
+              fi
+              echo "タグ ${tag} が同一コミットにあるため、既存のPreReleaseを更新します"
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "should_build=${should_build}"
+            echo "prerelease=${prerelease}"
+            echo "make_latest=${make_latest}"
+          } >> "$GITHUB_OUTPUT"
+          echo "branch=${branch} version=${version} tag=${tag} should_build=${should_build}"
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            # 成果物のglibc要求を上げすぎないよう22.04でビルドする
+            os: ubuntu-22.04
+          - name: macos-universal
+            # arm64ランナーでarm64+x86_64のFatバイナリを作る。
+            # IntelランナーはHomebrewボトルが無く依存が全部
+            # ソースビルドになり24分以上かかったため使わない
+            os: macos-latest
+          - name: windows-x86_64
+            os: windows-latest
+    steps:
+      # このリポジトリはSHA-256形式で、actions/checkout(git)が
+      # "mismatched algorithms: client sha1; server sha256" で失敗するため、
+      # GitHub APIのtarballでソースを取得する
+      - name: ソースを取得 (API tarball)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
+
+      # ---- OSごとの依存(GTK3 / OpenSSL) ----
+      # actions/cacheはgitチェックアウト不要なのでSHA-256リポジトリでも使える。
+      # キーはOS+対象ファイルのハッシュで、古いキャッシュはrestore-keysの
+      # 前方一致で拾いつつ、内容が変われば新しいキーで保存し直す
+      - name: aptキャッシュ (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-cache
+          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/build-release.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-
+
+      - name: 依存を入れる (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/apt-cache/partial
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$HOME/apt-cache" \
+            pkg-config libgtk-3-dev libssl-dev ca-certificates zstd
+          # キャッシュ保存用に所有権をrunnerへ戻し、lockは除く
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-cache
+          rm -f ~/apt-cache/lock ~/apt-cache/partial/*
+
+      - name: Homebrewキャッシュ (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-${{ matrix.name }}-${{ hashFiles('.github/workflows/build-release.yml') }}
+          restore-keys: |
+            brew-${{ matrix.name }}-
+
+      - name: condaキャッシュ (macOS x86_64依存)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/micromamba/pkgs
+          key: conda-osx-64-${{ hashFiles('.github/workflows/build-release.yml') }}
+          restore-keys: |
+            conda-osx-64-
+
+      - name: 依存を入れる (macOS / arm64 + x86_64)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          formulae="gtk+3 openssl@3 pkg-config dylibbundler ca-certificates adwaita-icon-theme hicolor-icon-theme librsvg"
+          # arm64用 (/opt/homebrew)
+          # shellcheck disable=SC2086
+          /opt/homebrew/bin/brew install $formulae
+          # Homebrew既定のopenssl(@4)が/opt/homebrew/libにリンクされていると、
+          # openssl@3を指定してもリンク探索順で@4を掴んでしまう
+          # (ヘッダは@3・実体は@4という食い違いになるため)。
+          # @4を指すリンクだけ外して、@3に固定する
+          for link in /opt/homebrew/lib/libssl.dylib \
+                      /opt/homebrew/lib/libcrypto.dylib \
+                      /opt/homebrew/lib/pkgconfig/openssl.pc \
+                      /opt/homebrew/lib/pkgconfig/libssl.pc \
+                      /opt/homebrew/lib/pkgconfig/libcrypto.pc; do
+            if [ -L "$link" ]; then
+              case "$(readlink "$link")" in
+                *openssl@4*) rm "$link" ;;
+              esac
+            fi
+          done
+          # x86_64用依存はconda-forgeのosx-64パッケージで用意する。
+          # 新しいmacOSではIntel用Homebrewが導入できず
+          # ("Homebrew on macOS is only supported on Apple Silicon processors!")、
+          # Intelランナーはボトル無しで全ソースビルドになり遅すぎるため。
+          # micromamba(arm64版)でosx-64環境を作り、依存だけ取り出す
+          # (x86_64バイナリは実行せず、ヘッダとdylibだけ使う)
+          mkdir -p "$HOME/micromamba/bin"
+          curl -Ls https://micro.mamba.pm/api/micromamba/osx-arm64/latest \
+            | tar -xvj -C "$HOME/micromamba" bin/micromamba
+          export MAMBA_ROOT_PREFIX="$HOME/micromamba"
+          # libintl-develは明示する。glibの.pcが-lintlを要求するが、
+          # libintl(ランタイム)だけでは版付きdylibしか入らず
+          # libintl.dylib(リンク名)が無くてldが落ちるため
+          CONDA_SUBDIR=osx-64 "$HOME/micromamba/bin/micromamba" create -y \
+            -p "$PWD/.conda-x86_64" -c conda-forge --platform osx-64 \
+            gtk3 "openssl=3" pkg-config librsvg libintl-devel \
+            adwaita-icon-theme hicolor-icon-theme ca-certificates
+          ls .conda-x86_64/lib/libgtk-3.dylib .conda-x86_64/lib/libssl.dylib \
+            .conda-x86_64/lib/libintl.dylib
+
+      - name: 依存を入れる (Windows / MSYS2 UCRT64)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          # MINGW64は非推奨のためUCRT64を使う
+          msystem: UCRT64
+          update: true
+          cache: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ca-certificates
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-zstd
+            tar
+
+      - name: Rustを入れる (Linux)
+        if: runner.os == 'Linux'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rustを入れる (macOS)
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rustを入れる (Windows)
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      # Cargoレジストリとビルド成果物。Cargo.lockが変わればキーが変わり、
+      # 古いビルドキャッシュを引きずらない(restore-keysで部分再利用はする)
+      - name: Cargoキャッシュ
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # v2: macOS arm64がopenssl@4にリンクした古いビルド成果物を
+          # 引き継がないためキーを切り替えた (issue #6)
+          key: cargo-v2-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-v2-${{ matrix.name }}-
+
+      # ---- ビルド ----
+      - name: テスト (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo test --locked
+
+      - name: ビルド (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: テスト (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          # テストはネイティブ(arm64)だけ回す
+          openssl_prefix="$(/opt/homebrew/bin/brew --prefix openssl@3)"
+          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
+          PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
+          OPENSSL_DIR="${openssl_prefix}" \
+          OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
+          OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
+            cargo test --locked --target aarch64-apple-darwin
+
+      - name: ビルド (macOS / arm64 + x86_64)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          # 成果物が最新OS専用にならないよう下限を指定する
+          # (Homebrewのdylib自体の下限がこれより高い場合はそちらが効く)
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          # dylibbundlerがinstall_nameを書き換えるため、ヘッダに
+          # 余白を確保する。無いと"larger updated load commands do not fit"で落ちる
+          RUSTFLAGS: "-C link-arg=-Wl,-headerpad_max_install_names"
+        run: |
+          set -euo pipefail
+          # OpenSSLは両archとも3系に揃える。違う版を掴んだら落とす。
+          # arm64はHomebrew openssl@3の静的ライブラリが選ばれ、
+          # x86_64はconda版のlibssl.3に動的リンクする
+          check_openssl() {
+            echo "OpenSSL参照 ($1):"
+            otool -L "$1" | grep -E 'lib(ssl|crypto)\.' || true
+            nm "$1" > /tmp/rumichat-nm.txt 2>/dev/null || true
+            grep 'SSL_connect' /tmp/rumichat-nm.txt | head -3 || true
+            if otool -L "$1" | grep -Eq 'lib(ssl|crypto)\.4\.dylib'; then
+              echo "::error::OpenSSL 4系にリンクしています: $1"
+              exit 1
+            fi
+            if otool -L "$1" | grep -q 'libssl\.3\.dylib'; then
+              echo "OpenSSL 3系に動的リンク: $1"
+            elif ! otool -L "$1" | grep -q 'libssl\.' \
+                && grep -q 'SSL_connect' /tmp/rumichat-nm.txt; then
+              # Homebrewのopenssl@3は静的ライブラリもあり、
+              # そちらが選ばれる場合がある。ヘッダと実体が同じ@3なので問題なし
+              echo "OpenSSL 3系に静的リンク: $1"
+            else
+              echo "::error::libssl.3.dylibにリンクしていません: $1"
+              exit 1
+            fi
+          }
+          # ---- arm64 ----
+          openssl_prefix="$(/opt/homebrew/bin/brew --prefix openssl@3)"
+          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
+          PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
+          OPENSSL_DIR="${openssl_prefix}" \
+          OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
+          OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
+            cargo build --release --locked --target aarch64-apple-darwin
+          check_openssl target/aarch64-apple-darwin/release/rumichat
+          # ---- x86_64 (依存はconda-forge osx-64環境のもの) ----
+          # pkg-config自体はarm64版を使い、.pcはx86_64環境のものを読む
+          conda_prefix="$PWD/.conda-x86_64"
+          PKG_CONFIG_ALLOW_CROSS=1 \
+          PKG_CONFIG=/opt/homebrew/bin/pkg-config \
+          PKG_CONFIG_PATH="${conda_prefix}/lib/pkgconfig:${conda_prefix}/share/pkgconfig" \
+          OPENSSL_DIR="${conda_prefix}" \
+          OPENSSL_LIB_DIR="${conda_prefix}/lib" \
+          OPENSSL_INCLUDE_DIR="${conda_prefix}/include" \
+          CC_x86_64_apple_darwin="clang -arch x86_64" \
+          CXX_x86_64_apple_darwin="clang++ -arch x86_64" \
+            cargo build --release --locked --target x86_64-apple-darwin
+          check_openssl target/x86_64-apple-darwin/release/rumichat
+
+      - name: テスト (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          PKG_CONFIG_PATH: /ucrt64/lib/pkgconfig:/ucrt64/share/pkgconfig
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          OPENSSL_DIR: /ucrt64
+          OPENSSL_LIB_DIR: /ucrt64/lib
+          OPENSSL_INCLUDE_DIR: /ucrt64/include
+        run: |
+          set -euo pipefail
+          cargo_bin="$(cygpath -u "${USERPROFILE:-C:\\Users\\runneradmin}")/.cargo/bin"
+          export PATH="${cargo_bin}:${PATH}"
+          cargo test --locked --target x86_64-pc-windows-gnu
+
+      - name: ビルド (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          PKG_CONFIG_PATH: /ucrt64/lib/pkgconfig:/ucrt64/share/pkgconfig
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          OPENSSL_DIR: /ucrt64
+          OPENSSL_LIB_DIR: /ucrt64/lib
+          OPENSSL_INCLUDE_DIR: /ucrt64/include
+        run: |
+          set -euo pipefail
+          # rustupで入れたcargoをMSYS2シェルから見えるようにする
+          cargo_bin="$(cygpath -u "${USERPROFILE:-C:\\Users\\runneradmin}")/.cargo/bin"
+          export PATH="${cargo_bin}:${PATH}"
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+
+      # ---- 成果物を固める ----
+      - name: 成果物を固める (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dist="rumichat-${TAG}-linux-x86_64"
+          mkdir -p "dist/${dist}"
+          cp target/release/rumichat "dist/${dist}/"
+          cp icon.png rumichat.desktop README.md LICENSE "dist/${dist}/"
+          # OpenSSLの既定CA探索先が無い環境向けにCA証明書を同梱する
+          mkdir -p "dist/${dist}/share/ssl/certs"
+          cp /etc/ssl/certs/ca-certificates.crt \
+            "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+          # GTK3 / OpenSSLは実行環境のシステムライブラリを使う
+          tar -I 'zstd -T0 -19' -cf "dist/${dist}.tar.zst" -C dist "${dist}"
+          rm -rf "dist/${dist}"
+
+      - name: 成果物を固める (macOS / universal)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          dist="rumichat-${TAG}-macos-universal"
+          arm_prefix="$(/opt/homebrew/bin/brew --prefix)"
+          x86_prefix="$PWD/.conda-x86_64"
+          mkdir -p "dist/${dist}/lib" "dist/${dist}/share"
+          cp icon.png README.md LICENSE "dist/${dist}/"
+
+          # ---- archごとにステージを作り、dylibbundlerで依存を同梱する ----
+          # stage_arm64 / stage_x86_64 に rumichat + lib/ ができる。
+          # install_nameは両archとも
+          # @executable_path/../Resources/lib/... に揃うため
+          # (.appのContents/MacOS/rumichatから
+          # Contents/Resources/libを参照する形)、
+          # 後でlipo結合しても参照はそのまま使える
+          stage_arch() {
+            # $1=arch名 $2=依存のprefix $3=バイナリのパス
+            local arch_name="$1" dep_prefix="$2" binary="$3"
+            local stage="stage_${arch_name}"
+            mkdir -p "${stage}/lib"
+            cp "${binary}" "${stage}/rumichat"
+            # dlopenモジュール類を同梱する。gioだけは無くてもよい
+            # (glib-networking等が無いと存在せず、arm64側にも実体は無い。
+            # TLSはOpenSSL直結でGIOモジュールを使わないため実害なし)
+            local module_dir
+            for module_dir in \
+              "${dep_prefix}/lib/gdk-pixbuf-2.0" \
+              "${dep_prefix}/lib/gtk-3.0" \
+              "${dep_prefix}/lib/gio"; do
+              if [ -d "$module_dir" ]; then
+                cp -RL "$module_dir" "${stage}/lib/"
+              elif [ "$module_dir" = "${dep_prefix}/lib/gio" ]; then
+                echo "gioモジュール無し (${arch_name}): $module_dir"
+              else
+                echo "::error::モジュールが見つからない (${arch_name}): $module_dir"
+                exit 1
+              fi
+            done
+            # SVGローダーの名前を.soに揃える。conda-forge版は
+            # libpixbufloader_svg.dylibという名前で、loaders.cacheが
+            # 参照する.so名と合わないため、そのままではIntel Macで
+            # SVGが読めず、librsvgも同梱対象から漏れる
+            local svg_loader_dir="${stage}/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+            # ローダーのinstall_name (id) にビルド環境のパスが残るため書き換える
+            if [ -f "${svg_loader_dir}/libpixbufloader_svg.dylib" ]; then
+              if [ -f "${svg_loader_dir}/libpixbufloader_svg.so" ]; then
+                rm "${svg_loader_dir}/libpixbufloader_svg.dylib"
+              else
+                mv "${svg_loader_dir}/libpixbufloader_svg.dylib" \
+                  "${svg_loader_dir}/libpixbufloader_svg.so"
+              fi
+            fi
+            if [ -f "${svg_loader_dir}/libpixbufloader_svg.so" ]; then
+              chmod u+w "${svg_loader_dir}/libpixbufloader_svg.so"
+              install_name_tool -id \
+                '@executable_path/../Resources/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so' \
+                "${svg_loader_dir}/libpixbufloader_svg.so" 2>/dev/null || true
+            fi
+            # 壊れたシンボリックリンクは同梱前に除く
+            find "${stage}" -type l ! -exec test -e {} \; -delete
+            chmod -R u+w "${stage}/lib"
+            # 依存dylibを同梱し、@executable_path/../Resources/lib を参照させる。
+            # dlopenされるモジュール(.so)の依存も漏らさないよう全部渡す。
+            # -odはdest-dirの中身を全消去するため使わない
+            # (先にコピーしたモジュールまで消えてchmodで落ちる)
+            local bundle_args=(-of -cd -b -d "${stage}/lib" -p '@executable_path/../Resources/lib/' -s "${dep_prefix}/lib")
+            bundle_args+=(-x "${stage}/rumichat")
+            local module
+            while IFS= read -r module; do
+              bundle_args+=(-x "$module")
+            done < <(find "${stage}/lib" -type f -name '*.so' | sort)
+            /opt/homebrew/bin/dylibbundler "${bundle_args[@]}"
+          }
+          stage_arch arm64 "/opt/homebrew" \
+            target/aarch64-apple-darwin/release/rumichat
+          stage_arch x86_64 "$x86_prefix" \
+            target/x86_64-apple-darwin/release/rumichat
+
+          # ---- Fatバイナリ化 (本体 + lib配下のMach-O全部) ----
+          lipo -create stage_arm64/rumichat stage_x86_64/rumichat \
+            -output "dist/${dist}/rumichat"
+          # lib配下は両archの和集合を取り、同名Mach-Oはlipoで結合する。
+          # 片方にしか無いものはそのまま入れる。これは実害なし:
+          # 参照するのはそのarchのスライスだけで、ファイル自体は存在する。
+          # 例: libdeflate/libc++/libexpat/libffi/libiconv/libLerc/libzは
+          # x86_64のみ (arm64はシステム版使用か依存なし)、
+          # libdatrie/libthai/libbrotli*/libX11系はarm64のみ
+          # (x86_64側は依存なし)、libpcre2-8は命名差で両方存在、
+          # printbackend-cupsはarm64のみ (conda gtk3に無く、印刷機能も無い)。
+          # 本当に欠けている場合は下の参照検証で落とす
+          (cd stage_arm64/lib && find . -type f) > /tmp/arm_files.txt
+          (cd stage_x86_64/lib && find . -type f) > /tmp/x86_files.txt
+          sort -u /tmp/arm_files.txt /tmp/x86_files.txt > /tmp/all_files.txt
+          while IFS= read -r rel; do
+            rel="${rel#./}"
+            mkdir -p "dist/${dist}/lib/$(dirname "$rel")"
+            arm_file="stage_arm64/lib/${rel}"
+            x86_file="stage_x86_64/lib/${rel}"
+            if [ -f "$arm_file" ] && [ -f "$x86_file" ]; then
+              if file "$arm_file" | grep -q 'Mach-O'; then
+                if ! lipo -create "$arm_file" "$x86_file" \
+                    -output "dist/${dist}/lib/${rel}"; then
+                  echo "::error::lipo結合に失敗: ${rel}"
+                  exit 1
+                fi
+              else
+                # .cache等のデータファイルはarm64側を使う(パスは後で置換)
+                cp "$arm_file" "dist/${dist}/lib/${rel}"
+              fi
+            elif [ -f "$arm_file" ]; then
+              echo "arm64のみ (参照側に存在するので実害なし): ${rel}"
+              cp "$arm_file" "dist/${dist}/lib/${rel}"
+            else
+              echo "x86_64のみ (参照側に存在するので実害なし): ${rel}"
+              cp "$x86_file" "dist/${dist}/lib/${rel}"
+            fi
+          done < /tmp/all_files.txt
+          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
+          find "dist/${dist}/lib" -name '*.cache' \
+            -exec sed -i '' \
+              -e "s|${arm_prefix}/lib|@EXE_DIR@/lib|g" \
+              -e "s|${x86_prefix}/lib|@EXE_DIR@/lib|g" {} +
+          echo "本体のアーキテクチャ: $(lipo -info "dist/${dist}/rumichat")"
+          # 参照検証: 全Mach-Oについて、archごとに
+          # @executable_path/../Resources/lib/... の参照先が存在し、
+          # そのarchを含むことを確かめる。ビルド環境の絶対パス参照が
+          # 残っていたら落とす。loaders.cache / immodules.cacheが
+          # 参照するモジュールは両arch入り (Fat) であることも確かめる
+          DIST_DIR="dist/${dist}" python3 - <<'PY'
+          import os, re, subprocess, sys
+          dist = os.environ["DIST_DIR"]
+          lib = os.path.join(dist, "lib")
+          errors = []
+          def archs(path):
+              out = subprocess.run(["lipo", "-info", path],
+                                   capture_output=True, text=True)
+              if out.returncode != 0:
+                  return []
+              found = []
+              for arch in ("arm64", "x86_64"):
+                  if arch in out.stdout:
+                      found.append(arch)
+              return found
+          def refs(path, arch):
+              out = subprocess.run(["otool", "-arch", arch, "-L", path],
+                                   capture_output=True, text=True)
+              result = []
+              for line in out.stdout.splitlines()[1:]:
+                  result.append(line.strip().split(" (")[0])
+              return result
+          targets = [os.path.join(dist, "rumichat")]
+          for root, _dirs, files in os.walk(lib):
+              for name in files:
+                  if name.endswith((".dylib", ".so")):
+                      targets.append(os.path.join(root, name))
+          for target in sorted(targets):
+              for arch in archs(target):
+                  for ref in refs(target, arch):
+                      if ref.startswith("@executable_path/../Resources/lib/"):
+                          rel = ref[len("@executable_path/../Resources/lib/"):]
+                          dest = os.path.join(lib, rel)
+                          if not os.path.isfile(dest):
+                              errors.append(f"{target} ({arch}): 参照先が無い {ref}")
+                          elif arch not in archs(dest):
+                              errors.append(f"{target} ({arch}): 参照先に{arch}が無い {ref}")
+                      elif ref.startswith(("/opt/homebrew/", "/Users/runner/")):
+                          errors.append(f"{target} ({arch}): ビルド環境のパス参照が残っている {ref}")
+          for cache in ("gdk-pixbuf-2.0/2.10.0/loaders.cache",
+                        "gtk-3.0/3.0.0/immodules.cache"):
+              cache_path = os.path.join(lib, cache)
+              if not os.path.isfile(cache_path):
+                  continue
+              text = open(cache_path, errors="ignore").read()
+              for rel in re.findall(r"@EXE_DIR@/lib/([^\"]+\.(?:so|dylib))", text):
+                  dest = os.path.join(lib, rel)
+                  if not os.path.isfile(dest):
+                      errors.append(f"{cache}: 参照先が無い {rel}")
+                  elif set(archs(dest)) != {"arm64", "x86_64"}:
+                      errors.append(f"{cache}: Fatでない {rel} {archs(dest)}")
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}")
+              sys.exit(1)
+          print("参照検証OK")
+          PY
+
+          # ---- GTK実行時データ (arch非依存なのでarm64側から取る) ----
+          # dylibだけ同梱しても、Homebrewの無い環境では
+          # スキーマ・アイコン等が見つからない
+          brew_arm() { /opt/homebrew/bin/brew "$@"; }
+          mkdir -p "dist/${dist}/share/glib-2.0/schemas"
+          # Homebrewの配置は版で変わるため、存在するものだけ集める。
+          # スキーマXMLがあればその場でコンパイルし、無ければ
+          # gschemas.compiledを探して使う。どちらも無ければ警告のみ
+          # (GTK既定スキーマ無しでも起動はするが、設定が効かない)
+          schema_found=0
+          for formula in glib gtk+3; do
+            formula_prefix="$(brew_arm --prefix "$formula" 2>/dev/null || true)"
+            [ -n "$formula_prefix" ] || continue
+            while IFS= read -r xml; do
+              cp "$xml" "dist/${dist}/share/glib-2.0/schemas/"
+              schema_found=1
+            done < <(find "$formula_prefix/share" -path '*/glib-2.0/schemas/*.xml' 2>/dev/null)
+          done
+          if [ "$schema_found" = 1 ]; then
+            compile_schemas="$(find "$(brew_arm --prefix glib)/bin" -name 'glib-compile-schemas' 2>/dev/null | head -1)"
+            if [ -n "$compile_schemas" ]; then
+              "$compile_schemas" "dist/${dist}/share/glib-2.0/schemas" || \
+                echo "::warning::glib-compile-schemasに失敗"
+            fi
+          else
+            compiled="$(find "${arm_prefix}/share" -name 'gschemas.compiled' 2>/dev/null | head -1)"
+            if [ -n "$compiled" ]; then
+              cp "$compiled" "dist/${dist}/share/glib-2.0/schemas/"
+            else
+              echo "::warning::glibスキーマが見つからない。成果物にスキーマ無し"
+            fi
+          fi
+          mkdir -p "dist/${dist}/share/icons"
+          cp -RL "$(brew_arm --prefix adwaita-icon-theme)/share/icons/Adwaita" \
+            "dist/${dist}/share/icons/"
+          cp -RL "$(brew_arm --prefix hicolor-icon-theme)/share/icons/hicolor" \
+            "dist/${dist}/share/icons/"
+          if [ -d "$(brew_arm --prefix gtk+3)/share/themes" ]; then
+            cp -RL "$(brew_arm --prefix gtk+3)/share/themes" "dist/${dist}/share/"
+          fi
+          mkdir -p "dist/${dist}/share/locale/ja/LC_MESSAGES"
+          for formula in glib gtk+3 gdk-pixbuf; do
+            locale_dir="$(brew_arm --prefix "$formula")/share/locale/ja/LC_MESSAGES"
+            if [ -d "$locale_dir" ]; then
+              cp "$locale_dir"/*.mo "dist/${dist}/share/locale/ja/LC_MESSAGES/" || true
+            fi
+          done
+          mkdir -p "dist/${dist}/share/ssl/certs"
+          cp -L "${arm_prefix}/etc/ca-certificates/cert.pem" \
+            "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+
+          # ---- .appに組み立ててdmgにする ----
+          # 本体はContents/MacOS、lib/share/icon.pngはContents/Resources。
+          # 起動時の同梱データ探索 (setup_bundled_runtime / CA証明書 /
+          # アプリアイコン) はContents/Resources配下を見る形に
+          # 既に対応している
+          app="dmg_root/rumichat.app"
+          mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
+          mv "dist/${dist}/rumichat" "${app}/Contents/MacOS/"
+          mv "dist/${dist}/lib" "dist/${dist}/share" \
+            "dist/${dist}/icon.png" "${app}/Contents/Resources/"
+          # README/LICENSEはdmg直下にも置く
+          mv "dist/${dist}/README.md" "dist/${dist}/LICENSE" dmg_root/
+          rmdir "dist/${dist}"
+          ln -s /Applications dmg_root/Applications
+
+          # アイコン (icon.pngは256x256なので、512以上は拡大になる。
+          # iconutilが要求するサイズ一式を揃える)
+          iconset="icon.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" icon.png \
+              --out "${iconset}/icon_${size}x${size}.png" >/dev/null
+          done
+          for size in 16 32 128 256 512; do
+            double=$((size * 2))
+            sips -z "$double" "$double" icon.png \
+              --out "${iconset}/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$iconset" \
+            -o "${app}/Contents/Resources/icon.icns"
+          rm -rf "$iconset"
+
+          cat > "${app}/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>ja</string>
+            <key>CFBundleDisplayName</key>
+            <string>るみチャット</string>
+            <key>CFBundleExecutable</key>
+            <string>rumichat</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
+            <key>CFBundleIdentifier</key>
+            <string>jp.rumiserver.rumichat</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>rumichat</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+          # lipo結合とinstall_name書き換えで署名が壊れるため、
+          # ad-hocで再署名する。内側 (dylib/モジュール/本体) から
+          # 署名して、最後に.app自体を署名する
+          # (Apple Siliconでは署名の無い/壊れた実行ファイルが起動しない。
+          # 公証はしていないため、初回起動は右クリック→開くが要る)
+          find "${app}" -type f \
+            \( -name '*.dylib' -o -name '*.so' -o -name 'rumichat' \) \
+            -exec codesign --force --sign - {} +
+          codesign --force --sign - "${app}"
+          codesign --verify "${app}"
+
+          hdiutil create -volname "rumichat ${TAG}" \
+            -srcfolder dmg_root -ov -format UDZO "dist/${dist}.dmg"
+          rm -rf dmg_root stage_arm64 stage_x86_64
+
+      - name: 成果物を固める (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dist="rumichat-${TAG}-windows-x86_64"
+          prefix="/ucrt64"
+          mkdir -p "dist/${dist}/lib" "dist/${dist}/share"
+          cp target/x86_64-pc-windows-gnu/release/rumichat.exe "dist/${dist}/"
+          cp icon.png README.md LICENSE "dist/${dist}/"
+
+          # GTK実行時データ(スキーマ・pixbufローダー・IMモジュール・
+          # GIOモジュール・アイコン・テーマ・ロケール・CA証明書)
+          mkdir -p "dist/${dist}/share/glib-2.0/schemas"
+          if [ -f "${prefix}/share/glib-2.0/schemas/gschemas.compiled" ]; then
+            cp "${prefix}/share/glib-2.0/schemas/gschemas.compiled" \
+              "dist/${dist}/share/glib-2.0/schemas/"
+          else
+            cp "${prefix}/share/glib-2.0/schemas"/*.xml \
+              "dist/${dist}/share/glib-2.0/schemas/" || true
+            "${prefix}/bin/glib-compile-schemas" \
+              "dist/${dist}/share/glib-2.0/schemas"
+          fi
+          cp -rL "${prefix}/lib/gdk-pixbuf-2.0" "dist/${dist}/lib/"
+          cp -rL "${prefix}/lib/gtk-3.0" "dist/${dist}/lib/"
+          cp -rL "${prefix}/lib/gio" "dist/${dist}/lib/"
+          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
+          find "dist/${dist}/lib" -name '*.cache' \
+            -exec sed -i "s|${prefix}/lib|@EXE_DIR@/lib|g" {} +
+          mkdir -p "dist/${dist}/share/icons"
+          cp -rL "${prefix}/share/icons/Adwaita" "dist/${dist}/share/icons/"
+          cp -rL "${prefix}/share/icons/hicolor" "dist/${dist}/share/icons/"
+          if [ -d "${prefix}/share/themes" ]; then
+            cp -rL "${prefix}/share/themes" "dist/${dist}/share/"
+          fi
+          mkdir -p "dist/${dist}/share/locale/ja/LC_MESSAGES"
+          if [ -d "${prefix}/share/locale/ja/LC_MESSAGES" ]; then
+            cp "${prefix}/share/locale/ja/LC_MESSAGES"/*.mo \
+              "dist/${dist}/share/locale/ja/LC_MESSAGES/" || true
+          fi
+          mkdir -p "dist/${dist}/etc/gtk-3.0"
+          if [ -f "${prefix}/etc/gtk-3.0/settings.ini" ]; then
+            cp "${prefix}/etc/gtk-3.0/settings.ini" "dist/${dist}/etc/gtk-3.0/"
+          fi
+          mkdir -p "dist/${dist}/share/ssl/certs"
+          cp "${prefix}/etc/ssl/certs/ca-bundle.crt" \
+            "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+
+          # 依存DLLを再帰的に集める(/ucrt64/bin配下のものだけ)。
+          # exe直下だけでなく、dlopenされるモジュールDLL(lib配下)の
+          # 依存(libpng/libjpeg等)も漏らさないよう全体を走査する
+          while :; do
+            before="$(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
+            find "dist/${dist}" -type f \( -name '*.exe' -o -name '*.dll' \) -print0 \
+              | while IFS= read -r -d '' file; do
+                  ldd "$file" 2>/dev/null \
+                    | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\/ucrt64\/bin\/.*\.dll$/) print $i }' \
+                    | while read -r dll; do
+                        cp -n "$dll" "dist/${dist}/" || true
+                      done
+                done
+            after="$(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
+            if [ "$before" = "$after" ]; then
+              break
+            fi
+          done
+          echo "同梱DLL数: $(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
+
+          tar -I 'zstd -T0 -19' -cf "dist/${dist}.tar.zst" -C dist "${dist}"
+          rm -rf "dist/${dist}"
+
+      - name: 成果物をアップロード
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: release
+    needs: [prepare, build]
+    # リリース発行はpush時のみ。PRではビルドだけ回す
+    if: github.event_name == 'push' && needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 成果物を集める
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      # gh release createはタグが無ければAPIでタグを作成する(--targetで
+      # 対象コミット指定)ため、gitチェックアウトは不要
+      - name: リリースを発行
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
+        run: |
+          set -euo pipefail
+          ls dist/*
+          # 自動生成ノートは見出しが英語のため、日本語に置換して使う
+          # 「新しい貢献者」の枠は不要なため除く
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" --jq .body \
+            | awk '/^## New Contributors$/{skip=1} /^\*\*Full Changelog\*\*:/{skip=0} skip==0' \
+            | sed -e "s/^## What's Changed$/## 変更内容/" \
+                  -e "s/^\*\*Full Changelog\*\*:/**全ての変更**:/" \
+            > release-notes.md
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # developの再実行等。成果物を差し替え、説明も日本語で更新する
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --prerelease --latest=false
+            elif [ "$MAKE_LATEST" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --prerelease=false --latest
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+            fi
+          else
+            args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file release-notes.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease --latest=false)
+            elif [ "$MAKE_LATEST" = "true" ]; then
+              args+=(--latest)
+            fi
+            gh release create "$TAG" dist/* "${args[@]}"
+          fi
