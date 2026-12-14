@@ -1675,7 +1675,7 @@ fn show_create_menu(app: &SharedApp, button: &gtk::Button) {
 	menu.popup_at_widget(button, gdk::Gravity::NorthWest, gdk::Gravity::SouthWest, None);
 }
 
-fn show_left_header_menu(app: &SharedApp, button: &gtk::MenuButton) {
+fn show_left_header_menu(app: &SharedApp, button: &gtk::Button) {
 	let menu = gtk::Menu::new();
 	let room_item = gtk::MenuItem::with_label("部屋を作成");
 	let request_item = gtk::MenuItem::with_label("承認待ち一覧 (オーナー)");
@@ -1734,7 +1734,10 @@ fn show_left_header_menu(app: &SharedApp, button: &gtk::MenuButton) {
 	menu.append(&room_item);
 	menu.append(&request_item);
 	menu.show_all();
-	button.set_popup(Some(&menu));
+	//MenuButtonのclicked内でset_popupすると、ポップアップの
+	//トグル処理が先に終わっていてメニューが開かないため、
+	//通常ボタンからpopup_at_widgetで出す
+	menu.popup_at_widget(button, gdk::Gravity::NorthWest, gdk::Gravity::SouthWest, None);
 }
 
 //---------- ジョブ結果処理 ----------
@@ -2394,8 +2397,8 @@ fn build_ui_and_run(
 	left_header.set_halign(gtk::Align::Start);
 	left_header.set_ellipsize(pango::EllipsizeMode::End);
 	left_header.set_margin_start(8);
-	let left_menu_button = gtk::MenuButton::new();
-	left_menu_button.set_label("☰");
+	let left_menu_button = gtk::Button::with_label("☰");
+	left_menu_button.set_tooltip_text(Some("グループメニュー"));
 	left_header_box.pack_start(&left_header, true, true, 0);
 	left_header_box.pack_start(&left_menu_button, false, false, 0);
 	left_box.pack_start(&left_header_box, false, false, 0);
