@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=るみチャット
+Comment=るみさーばーのチャットクライアント
+Exec=chat-client
+Icon=rumichat
+Terminal=false
+Categories=Network;Chat;
+StartupWMClass=chat-client
