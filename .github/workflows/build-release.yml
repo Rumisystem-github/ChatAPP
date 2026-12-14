@@ -1,6 +1,8 @@
-# master / develop への push で Linux / macOS / Windows 向けにビルドし、
-# develop は「バージョン+コミットID」のPreRelease、
-# master は「バージョン」のLatestリリースを発行する。
+# master / develop への push と develop 向けPRで
+# Linux / macOS / Windows 向けにビルドする。
+# リリース発行はpush時のみで、develop は「バージョン+コミットID」の
+# PreRelease、master は「バージョン」のLatestリリースを発行する。
+# PRではビルドと成果物のアップロードだけ行う。
 # 配布形式は Linux / Windows が tar.zst、macOS が dmg (.app入り)。
 # masterで同バージョンのタグが既にあれば何もしない(ビルドもしない)。
 name: build-release
@@ -10,14 +12,18 @@ on:
     branches:
       - master
       - develop
+  pull_request:
+    branches:
+      - develop
 
 permissions:
   contents: read
 
-# リリース発行の競合を避けるため、同じブランチの実行は直列化する
+# リリース発行の競合を避けるため、pushは同じブランチの実行を直列化する。
+# PRは古い実行を止めて最新だけ回す
 concurrency:
   group: build-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -47,6 +53,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
@@ -58,7 +66,13 @@ jobs:
           branch="${GITHUB_REF_NAME}"
           short_sha="${GITHUB_SHA:0:7}"
           should_build=true
-          if [ "$branch" = "develop" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # PRではリリースを発行しない。タグは成果物名に使うだけなので、
+            # 既存タグと衝突しないPR番号入りの名前にする
+            tag="v${version}-pr${PR_NUMBER}-${short_sha}"
+            prerelease=true
+            make_latest=false
+          elif [ "$branch" = "develop" ]; then
             tag="v${version}-${short_sha}"
             prerelease=true
             make_latest=false
@@ -71,9 +85,12 @@ jobs:
             exit 1
           fi
 
-          # 既存タグの確認(API経由。gitはSHA-256リポジトリを扱えない)
+          # 既存タグの確認(API経由。gitはSHA-256リポジトリを扱えない)。
+          # PRではタグを作らないため確認しない
           tagged_sha=""
-          if ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>tag-err.txt)"; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "PRのためタグ確認は行いません"
+          elif ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>tag-err.txt)"; then
             object_type="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
             tagged_sha="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
             if [ "$object_type" = "tag" ]; then
@@ -698,7 +715,8 @@ jobs:
   release:
     name: release
     needs: [prepare, build]
-    if: needs.prepare.outputs.should_build == 'true'
+    # リリース発行はpush時のみ。PRではビルドだけ回す
+    if: github.event_name == 'push' && needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
