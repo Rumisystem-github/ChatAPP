@@ -318,8 +318,16 @@ jobs:
           # GTK実行時データ。dylibだけ同梱しても、Homebrewの無い環境では
           # スキーマ・画像ローダー・IMモジュール・アイコンが見つからない
           mkdir -p "dist/${dist}/share/glib-2.0/schemas"
-          cp "$(brew --prefix glib)/share/glib-2.0/schemas/gschemas.compiled" \
-            "dist/${dist}/share/glib-2.0/schemas/"
+          # Homebrewのglibにはgschemas.compiledが無い場合があるため、
+          # スキーマXMLを集めてその場でコンパイルする
+          for formula in glib gtk+3; do
+            schema_dir="$(brew --prefix "$formula")/share/glib-2.0/schemas"
+            if [ -d "$schema_dir" ]; then
+              cp "$schema_dir"/*.xml "dist/${dist}/share/glib-2.0/schemas/" || true
+            fi
+          done
+          "$(brew --prefix glib)/bin/glib-compile-schemas" \
+            "dist/${dist}/share/glib-2.0/schemas"
           cp -RL "$(brew --prefix gdk-pixbuf)/lib/gdk-pixbuf-2.0" "dist/${dist}/lib/"
           cp -RL "$(brew --prefix gtk+3)/lib/gtk-3.0" "dist/${dist}/lib/"
           cp -RL "$(brew --prefix glib)/lib/gio" "dist/${dist}/lib/"
@@ -377,8 +385,15 @@ jobs:
           # GTK実行時データ(スキーマ・pixbufローダー・IMモジュール・
           # GIOモジュール・アイコン・テーマ・ロケール・CA証明書)
           mkdir -p "dist/${dist}/share/glib-2.0/schemas"
-          cp "${prefix}/share/glib-2.0/schemas/gschemas.compiled" \
-            "dist/${dist}/share/glib-2.0/schemas/"
+          if [ -f "${prefix}/share/glib-2.0/schemas/gschemas.compiled" ]; then
+            cp "${prefix}/share/glib-2.0/schemas/gschemas.compiled" \
+              "dist/${dist}/share/glib-2.0/schemas/"
+          else
+            cp "${prefix}/share/glib-2.0/schemas"/*.xml \
+              "dist/${dist}/share/glib-2.0/schemas/" || true
+            "${prefix}/bin/glib-compile-schemas" \
+              "dist/${dist}/share/glib-2.0/schemas"
+          fi
           cp -rL "${prefix}/lib/gdk-pixbuf-2.0" "dist/${dist}/lib/"
           cp -rL "${prefix}/lib/gtk-3.0" "dist/${dist}/lib/"
           cp -rL "${prefix}/lib/gio" "dist/${dist}/lib/"
