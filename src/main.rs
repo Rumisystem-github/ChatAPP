@@ -147,6 +147,11 @@ struct App {
 	pending_scroll_restore: Rc<Cell<Option<(f64, f64)>>>,
 	//過去履歴の挿入中は下端追従を止める
 	inserting_older: bool,
+	//モーダルダイアログ表示中はジョブ・イベント処理を止めるための深さ。
+	//dialog.run()は入れ子のメインループを回すので、表示中にポーリングが
+	//発火するとborrow保持中のAppをborrow_mutしてpanicがCフレームを貫通する。
+	//borrow外で読める形にする
+	modal_depth: Rc<Cell<i32>>,
 	job_sender: Sender<Job>,
 }
 
@@ -353,7 +358,9 @@ fn show_error(app: &App, detail: &str) {
 		gtk::ButtonsType::Ok,
 		&format!("エラーが発生しました。\n▼詳細\n{}", detail),
 	);
+	app.modal_depth.set(app.modal_depth.get() + 1);
 	dialog.run();
+	app.modal_depth.set(app.modal_depth.get() - 1);
 	dialog.close();
 }
 
@@ -370,7 +377,9 @@ fn prompt_text(app: &App, title: &str, label_text: &str) -> Option<String> {
 	content.add(&label);
 	content.add(&entry);
 	dialog.show_all();
+	app.modal_depth.set(app.modal_depth.get() + 1);
 	let response = dialog.run();
+	app.modal_depth.set(app.modal_depth.get() - 1);
 	let text = entry.text().to_string();
 	dialog.close();
 	if response == gtk::ResponseType::Ok && text.trim().is_empty() == false {
@@ -2299,8 +2308,12 @@ fn show_join_request_dialog(app: &SharedApp, group_id: i64, root: &Value) {
 				)));
 				let accept_button = gtk::Button::with_label("承認");
 				let reject_button = gtk::Button::with_label("拒否");
+				//結果はダイアログを閉じるまで処理されないので、二重押しを防ぐ
 				let app_accept = app.clone();
-				accept_button.connect_clicked(move |_| {
+				let reject_for_accept = reject_button.clone();
+				accept_button.connect_clicked(move |button| {
+					button.set_sensitive(false);
+					reject_for_accept.set_sensitive(false);
 					spawn_job(&app_accept, move |config, auth| {
 						Job::JoinDecision(chat_api(
 							config,
@@ -2312,7 +2325,10 @@ fn show_join_request_dialog(app: &SharedApp, group_id: i64, root: &Value) {
 					});
 				});
 				let app_reject = app.clone();
-				reject_button.connect_clicked(move |_| {
+				let accept_for_reject = accept_button.clone();
+				reject_button.connect_clicked(move |button| {
+					button.set_sensitive(false);
+					accept_for_reject.set_sensitive(false);
 					spawn_job(&app_reject, move |config, auth| {
 						Job::JoinDecision(chat_api(
 							config,
@@ -2337,7 +2353,10 @@ fn show_join_request_dialog(app: &SharedApp, group_id: i64, root: &Value) {
 		content.add(&list);
 	}
 	dialog.show_all();
+	let modal_depth = app.borrow().modal_depth.clone();
+	modal_depth.set(modal_depth.get() + 1);
 	dialog.run();
+	modal_depth.set(modal_depth.get() - 1);
 	dialog.close();
 }
 
@@ -2756,6 +2775,7 @@ fn build_ui_and_run(
 		left_rebuilding: Rc::new(Cell::new(false)),
 		pending_scroll_restore: Rc::new(Cell::new(None)),
 		inserting_older: false,
+		modal_depth: Rc::new(Cell::new(0)),
 		job_sender,
 	}));
 
@@ -2865,8 +2885,15 @@ fn build_ui_and_run(
 	});
 
 	//ジョブ・ストリームのポーリング
+	//モーダル表示中はdialog.run()の入れ子ループでこのタイマーが発火する。
+	//その間に処理するとborrow保持中のAppをborrow_mutして落ちるので、
+	//閉じるまで受信せず溜めておく
 	let app_poll = app.clone();
+	let modal_depth = app.borrow().modal_depth.clone();
 	glib::timeout_add_local(Duration::from_millis(50), move || {
+		if modal_depth.get() > 0 {
+			return glib::ControlFlow::Continue;
+		}
 		while let Ok(job) = job_receiver.try_recv() {
 			handle_job(&app_poll, job);
 		}
