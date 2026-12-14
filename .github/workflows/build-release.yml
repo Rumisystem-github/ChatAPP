@@ -303,6 +303,9 @@ jobs:
           # 成果物が最新OS専用にならないよう下限を指定する
           # (Homebrewのdylib自体の下限がこれより高い場合はそちらが効く)
           MACOSX_DEPLOYMENT_TARGET: "12.0"
+          # dylibbundlerがinstall_nameを書き換えるため、ヘッダに
+          # 余白を確保する。無いと"larger updated load commands do not fit"で落ちる
+          RUSTFLAGS: "-C link-arg=-Wl,-headerpad_max_install_names"
         run: |
           set -euo pipefail
           # ---- arm64 ----
