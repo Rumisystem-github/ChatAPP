@@ -141,14 +141,40 @@ jobs:
           tar -xzf source.tar.gz --strip-components=1
 
       # ---- OSごとの依存(GTK3 / OpenSSL) ----
+      # actions/cacheはgitチェックアウト不要なのでSHA-256リポジトリでも使える。
+      # キーはOS+対象ファイルのハッシュで、古いキャッシュはrestore-keysの
+      # 前方一致で拾いつつ、内容が変われば新しいキーで保存し直す
+      - name: aptキャッシュ (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-cache
+          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/build-release.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-
+
       - name: 依存を入れる (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p ~/apt-cache/partial
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$HOME/apt-cache" \
             pkg-config libgtk-3-dev libssl-dev ca-certificates
+          # キャッシュ保存用に所有権をrunnerへ戻し、lockは除く
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-cache
+          rm -f ~/apt-cache/lock ~/apt-cache/partial/*
+
+      - name: Homebrewキャッシュ (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-${{ runner.os }}-${{ hashFiles('.github/workflows/build-release.yml') }}
+          restore-keys: |
+            brew-${{ runner.os }}-
 
       - name: 依存を入れる (macOS)
         if: runner.os == 'macOS'
@@ -175,6 +201,7 @@ jobs:
           # MINGW64は非推奨のためUCRT64を使う
           msystem: UCRT64
           update: true
+          cache: true
           install: >-
             mingw-w64-ucrt-x86_64-gtk3
             mingw-w64-ucrt-x86_64-openssl
@@ -195,6 +222,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+
+      # Cargoレジストリとビルド成果物。Cargo.lockが変わればキーが変わり、
+      # 古いビルドキャッシュを引きずらない(restore-keysで部分再利用はする)
+      - name: Cargoキャッシュ
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.name }}-
 
       # ---- ビルド ----
       - name: テスト (Linux / macOS)
