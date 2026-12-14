@@ -37,30 +37,6 @@ impl Value {
 		None
 	}
 
-	//辞書へ値を入れる。既存キーは上書きする。辞書でない場合はfalseで、valueは捨てられる
-	pub fn set(&mut self, key: &str, value: Value) -> bool {
-		if let Value::Dict(entry_list) = self {
-			for entry in entry_list.iter_mut() {
-				if entry.0 == key {
-					entry.1 = value;
-					return true;
-				}
-			}
-			entry_list.push((key.to_string(), value));
-			return true;
-		}
-		false
-	}
-
-	//配列へ値を追加する。配列でない場合はfalseで、valueは捨てられる
-	pub fn push(&mut self, value: Value) -> bool {
-		if let Value::Array(item_list) = self {
-			item_list.push(value);
-			return true;
-		}
-		false
-	}
-
 	//I32とI64のどちらでもi64として返す。それ以外の型はNone
 	pub fn as_i64(&self) -> Option<i64> {
 		match self {
@@ -84,13 +60,6 @@ impl Value {
 		None
 	}
 
-	pub fn as_dict(&self) -> Option<&[(String, Value)]> {
-		if let Value::Dict(entry_list) = self {
-			return Some(entry_list);
-		}
-		None
-	}
-
 	pub fn as_bool(&self) -> Option<bool> {
 		if let Value::Bool(value) = self {
 			return Some(*value);
@@ -105,12 +74,6 @@ impl Value {
 		None
 	}
 
-	pub fn is_null(&self) -> bool {
-		match self {
-			Value::Null => true,
-			_ => false,
-		}
-	}
 }
 
 //エンコードする。ルートは辞書か配列のみ
@@ -207,7 +170,7 @@ pub fn decode(data: &[u8]) -> Result<Value, String> {
 //Ok(None)はデータ不足(続きを待つ)、Errは壊れたデータ(接続を切る)
 //壊れた長さがデータ不足に見える場合があるので、呼び出し側でバッファ上限を決めること
 pub fn decode_stream(data: &[u8]) -> Result<Option<(Value, usize)>, String> {
-	if data.len() == 0 {
+	if data.is_empty() {
 		return Ok(None);
 	}
 	if data.len() < MAGIC_NUMBER.len() {
@@ -228,7 +191,7 @@ pub fn decode_stream(data: &[u8]) -> Result<Option<(Value, usize)>, String> {
 		return Err("ルートは辞書か配列でなければならない".to_string());
 	}
 	let mut reader = Reader {
-		data: data,
+		data,
 		offset: MAGIC_NUMBER.len(),
 	};
 	match decode_value(&mut reader, 0) {
@@ -556,30 +519,17 @@ mod test {
 
 	#[test]
 	fn helper_method() {
-		let mut value = mixed_dict();
+		let value = mixed_dict();
 		assert_eq!(value.get("a").unwrap().as_i64(), Some(1));
 		assert_eq!(value.get("e").unwrap().as_i64(), Some(-2));
 		assert_eq!(value.get("b").unwrap().as_str(), Some("hi"));
 		assert_eq!(value.get("c").unwrap().as_bool(), Some(true));
-		assert_eq!(value.get("d").unwrap().is_null(), true);
+		assert_eq!(value.get("d"), Some(&Value::Null));
 		assert_eq!(value.get("f").unwrap().as_binary(), Some(&[0x00, 0xFF, 0x10][..]));
 		assert_eq!(value.get("g").unwrap().as_array().unwrap().len(), 3);
-		assert_eq!(value.as_dict().unwrap().len(), 7);
 		assert_eq!(value.get("missing"), None);
 		assert_eq!(Value::I32(1).get("a"), None);
 		assert_eq!(Value::String("x".to_string()).as_i64(), None);
 
-		//setは既存キーを上書きし、順序は保つ
-		assert_eq!(value.set("a", Value::I32(9)), true);
-		assert_eq!(value.get("a").unwrap().as_i64(), Some(9));
-		assert_eq!(value.as_dict().unwrap().len(), 7);
-		assert_eq!(value.set("h", Value::Bool(false)), true);
-		assert_eq!(value.as_dict().unwrap().len(), 8);
-		assert_eq!(Value::Null.set("a", Value::Null), false);
-
-		let mut array = Value::Array(Vec::new());
-		assert_eq!(array.push(Value::I32(1)), true);
-		assert_eq!(array.as_array().unwrap().len(), 1);
-		assert_eq!(Value::Null.push(Value::Null), false);
 	}
 }

@@ -1,5 +1,7 @@
 //るみチャットクライアント(Rust+GTK3)
 //C版chat-client.cの移植。機能はREADME参照
+//真偽値の否定は!ではなく==falseと書く作法のため、clippyのbool_comparisonだけ許可する
+#![allow(clippy::bool_comparison)]
 mod net;
 mod rsdf;
 
@@ -95,7 +97,6 @@ struct App {
 	group_bar: gtk::Box,
 	left_list: gtk::ListBox,
 	left_header: gtk::Label,
-	left_menu_button: gtk::MenuButton,
 	chat_title: gtk::Label,
 	msg_list: gtk::ListBox,
 	msg_scroll: gtk::ScrolledWindow,
@@ -334,7 +335,7 @@ fn url_display_text(url: &str) -> String {
 	};
 	let rest = &url[scheme_end..];
 	let authority_end = rest
-		.find(|c| c == '/' || c == '?' || c == '#')
+		.find(['/', '?', '#'])
 		.unwrap_or(rest.len());
 	let authority = &rest[..authority_end];
 	let tail = &rest[authority_end..];
@@ -1146,7 +1147,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::keys::Key) -> glib::Propagation
 				return glib::Propagation::Proceed;
 			}
 			//書き換えた後は遡らない
-			if borrowed.entry.text().to_string() != borrowed.editing_original_text {
+			if borrowed.entry.text() != borrowed.editing_original_text {
 				return glib::Propagation::Stop;
 			}
 			let current_index = borrowed.rows.iter().position(|row| {
@@ -1177,7 +1178,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::keys::Key) -> glib::Propagation
 			if borrowed.editing_active == false {
 				return glib::Propagation::Proceed;
 			}
-			if borrowed.entry.text().to_string() != borrowed.editing_original_text {
+			if borrowed.entry.text() != borrowed.editing_original_text {
 				return glib::Propagation::Stop;
 			}
 			let current_index = borrowed.rows.iter().position(|row| {
@@ -1457,7 +1458,7 @@ fn fetch_message_detail(app: &SharedApp, message_id: i64) {
 }
 
 fn flush_pending_event_list(app: &SharedApp) {
-	let event_list: Vec<Value> = app.borrow_mut().pending_event_list.drain(..).collect();
+	let event_list: Vec<Value> = std::mem::take(&mut app.borrow_mut().pending_event_list);
 	for frame in &event_list {
 		handle_stream_event(app, frame);
 	}
@@ -1558,7 +1559,14 @@ impl App {
 				"group-icon"
 			});
 			button.set_size_request(48, 48);
-			button.set_tooltip_text(Some(&group.name));
+			let mut tooltip = group.name.clone();
+			if group.accepted == false {
+				tooltip.push_str("（承認待ち）");
+			}
+			if group.owner_id != 0 && group.owner_id == self.self_user_id {
+				tooltip.push_str("（オーナー）");
+			}
+			button.set_tooltip_text(Some(&tooltip));
 			let group_id = group.id;
 			let app_group = app.clone();
 			button.connect_clicked(move |_| {
@@ -2457,7 +2465,6 @@ fn build_ui_and_run(
 		group_bar,
 		left_list: left_list.clone(),
 		left_header,
-		left_menu_button: left_menu_button.clone(),
 		chat_title,
 		msg_list,
 		msg_scroll: msg_scroll.clone(),

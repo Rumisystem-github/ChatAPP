@@ -323,10 +323,8 @@ pub fn http_request(
 ) -> Option<HttpResponse> {
 	let (tls, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
 		(true, rest)
-	} else if let Some(rest) = base_url.strip_prefix("http://") {
-		(false, rest)
 	} else {
-		return None;
+		(false, base_url.strip_prefix("http://")?)
 	};
 	let authority = rest.split('/').next().unwrap_or("");
 	let (host, port) = match authority.rsplit_once(':') {
@@ -513,7 +511,7 @@ pub fn signed_api(
 	body: Option<Value>,
 ) -> Result<Value, String> {
 	let body_bytes = match &body {
-		Some(value) => Some(rsdf::encode(value).map_err(|e| e)?),
+		Some(value) => Some(rsdf::encode(value)?),
 		None => None,
 	};
 	let timestamp = SystemTime::now()
@@ -786,15 +784,10 @@ pub fn stream_thread(
 			}
 			//次のPINGまでフレームを読む。何か届けば生存
 			let mut received = false;
-			loop {
-				match stream_recv(&mut stream) {
-					Some(frame) => {
-						received = true;
-						if frame.get("TYPE").and_then(|v| v.as_str()) == Some("EVENT") {
-							let _ = sender.send(StreamMessage::Event(frame));
-						}
-					}
-					None => break,
+			while let Some(frame) = stream_recv(&mut stream) {
+				received = true;
+				if frame.get("TYPE").and_then(|v| v.as_str()) == Some("EVENT") {
+					let _ = sender.send(StreamMessage::Event(frame));
 				}
 			}
 			if received {
