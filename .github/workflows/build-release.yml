@@ -38,8 +38,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > "${RUNNER_TEMP}/source.tar.gz"
-          tar -xzf "${RUNNER_TEMP}/source.tar.gz" --strip-components=1
+          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
 
       - name: バージョンとタグを決める
         id: plan
@@ -72,17 +72,17 @@ jobs:
 
           # 既存タグの確認(API経由。gitはSHA-256リポジトリを扱えない)
           tagged_sha=""
-          if ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>"${RUNNER_TEMP}/tag-err.txt")"; then
+          if ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>tag-err.txt)"; then
             object_type="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
             tagged_sha="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
             if [ "$object_type" = "tag" ]; then
               # 注釈付きタグはコミットまで辿る
               tagged_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tagged_sha}" --jq '.object.sha')"
             fi
-          elif grep -q 'HTTP 404' "${RUNNER_TEMP}/tag-err.txt"; then
+          elif grep -q 'HTTP 404' tag-err.txt; then
             tagged_sha=""
           else
-            cat "${RUNNER_TEMP}/tag-err.txt" >&2
+            cat tag-err.txt >&2
             exit 1
           fi
 
@@ -136,8 +136,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > "${RUNNER_TEMP}/source.tar.gz"
-          tar -xzf "${RUNNER_TEMP}/source.tar.gz" --strip-components=1
+          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
 
       # ---- OSごとの依存(GTK3 / OpenSSL) ----
       - name: 依存を入れる (Linux)
