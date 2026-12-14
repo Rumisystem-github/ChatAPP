@@ -217,6 +217,21 @@ jobs:
           # arm64用 (/opt/homebrew)
           # shellcheck disable=SC2086
           /opt/homebrew/bin/brew install $formulae
+          # Homebrew既定のopenssl(@4)が/opt/homebrew/libにリンクされていると、
+          # openssl@3を指定してもリンク探索順で@4を掴んでしまう
+          # (ヘッダは@3・実体は@4という食い違いになるため)。
+          # @4を指すリンクだけ外して、@3に固定する
+          for link in /opt/homebrew/lib/libssl.dylib \
+                      /opt/homebrew/lib/libcrypto.dylib \
+                      /opt/homebrew/lib/pkgconfig/openssl.pc \
+                      /opt/homebrew/lib/pkgconfig/libssl.pc \
+                      /opt/homebrew/lib/pkgconfig/libcrypto.pc; do
+            if [ -L "$link" ]; then
+              case "$(readlink "$link")" in
+                *openssl@4*) rm "$link" ;;
+              esac
+            fi
+          done
           # x86_64用依存はconda-forgeのosx-64パッケージで用意する。
           # 新しいmacOSではIntel用Homebrewが導入できず
           # ("Homebrew on macOS is only supported on Apple Silicon processors!")、
@@ -282,9 +297,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          # v2: macOS arm64がopenssl@4にリンクした古いビルド成果物を
+          # 引き継がないためキーを切り替えた (issue #6)
+          key: cargo-v2-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ matrix.name }}-
+            cargo-v2-${{ matrix.name }}-
 
       # ---- ビルド ----
       - name: テスト (Linux)
@@ -327,6 +344,19 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,-headerpad_max_install_names"
         run: |
           set -euo pipefail
+          # OpenSSLは両archとも3系に揃える。違う版を掴んだら落とす
+          check_openssl() {
+            echo "OpenSSL参照 ($1):"
+            otool -L "$1" | grep -E 'lib(ssl|crypto)\.' || true
+            if otool -L "$1" | grep -Eq 'lib(ssl|crypto)\.4\.dylib'; then
+              echo "::error::OpenSSL 4系にリンクしています: $1"
+              exit 1
+            fi
+            if ! otool -L "$1" | grep -q 'libssl\.3\.dylib'; then
+              echo "::error::libssl.3.dylibにリンクしていません: $1"
+              exit 1
+            fi
+          }
           # ---- arm64 ----
           openssl_prefix="$(/opt/homebrew/bin/brew --prefix openssl@3)"
           gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
@@ -335,6 +365,7 @@ jobs:
           OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
           OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
             cargo build --release --locked --target aarch64-apple-darwin
+          check_openssl target/aarch64-apple-darwin/release/rumichat
           # ---- x86_64 (依存はconda-forge osx-64環境のもの) ----
           # pkg-config自体はarm64版を使い、.pcはx86_64環境のものを読む
           conda_prefix="$PWD/.conda-x86_64"
@@ -347,6 +378,7 @@ jobs:
           CC_x86_64_apple_darwin="clang -arch x86_64" \
           CXX_x86_64_apple_darwin="clang++ -arch x86_64" \
             cargo build --release --locked --target x86_64-apple-darwin
+          check_openssl target/x86_64-apple-darwin/release/rumichat
 
       - name: テスト (Windows)
         if: runner.os == 'Windows'
@@ -427,8 +459,9 @@ jobs:
             local stage="stage_${arch_name}"
             mkdir -p "${stage}/lib"
             cp "${binary}" "${stage}/rumichat"
-            # dlopenモジュール類は存在するものだけ同梱する
-            # (gioモジュールはglib-networking等が無いと存在しない)
+            # dlopenモジュール類を同梱する。gioだけは無くてもよい
+            # (glib-networking等が無いと存在せず、arm64側にも実体は無い。
+            # TLSはOpenSSL直結でGIOモジュールを使わないため実害なし)
             local module_dir
             for module_dir in \
               "${dep_prefix}/lib/gdk-pixbuf-2.0" \
@@ -436,10 +469,26 @@ jobs:
               "${dep_prefix}/lib/gio"; do
               if [ -d "$module_dir" ]; then
                 cp -RL "$module_dir" "${stage}/lib/"
+              elif [ "$module_dir" = "${dep_prefix}/lib/gio" ]; then
+                echo "gioモジュール無し (${arch_name}): $module_dir"
               else
-                echo "::warning::モジュールが見つからない (${arch_name}): $module_dir"
+                echo "::error::モジュールが見つからない (${arch_name}): $module_dir"
+                exit 1
               fi
             done
+            # SVGローダーの名前を.soに揃える。conda-forge版は
+            # libpixbufloader_svg.dylibという名前で、loaders.cacheが
+            # 参照する.so名と合わないため、そのままではIntel Macで
+            # SVGが読めず、librsvgも同梱対象から漏れる
+            local svg_loader_dir="${stage}/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+            if [ -f "${svg_loader_dir}/libpixbufloader_svg.dylib" ]; then
+              if [ -f "${svg_loader_dir}/libpixbufloader_svg.so" ]; then
+                rm "${svg_loader_dir}/libpixbufloader_svg.dylib"
+              else
+                mv "${svg_loader_dir}/libpixbufloader_svg.dylib" \
+                  "${svg_loader_dir}/libpixbufloader_svg.so"
+              fi
+            fi
             # 壊れたシンボリックリンクは同梱前に除く
             find "${stage}" -type l ! -exec test -e {} \; -delete
             chmod -R u+w "${stage}/lib"
@@ -464,8 +513,14 @@ jobs:
           lipo -create stage_arm64/rumichat stage_x86_64/rumichat \
             -output "dist/${dist}/rumichat"
           # lib配下は両archの和集合を取り、同名Mach-Oはlipoで結合する。
-          # 片方にしか無いものは警告を出してそのまま入れる
-          # (もう片方のarchでは読み込めない可能性がある)
+          # 片方にしか無いものはそのまま入れる。これは実害なし:
+          # 参照するのはそのarchのスライスだけで、ファイル自体は存在する。
+          # 例: libdeflate/libc++/libexpat/libffi/libiconv/libLerc/libzは
+          # x86_64のみ (arm64はシステム版使用か依存なし)、
+          # libdatrie/libthai/libbrotli*/libX11系はarm64のみ
+          # (x86_64側は依存なし)、libpcre2-8は命名差で両方存在、
+          # printbackend-cupsはarm64のみ (conda gtk3に無く、印刷機能も無い)。
+          # 本当に欠けている場合は下の参照検証で落とす
           (cd stage_arm64/lib && find . -type f) > /tmp/arm_files.txt
           (cd stage_x86_64/lib && find . -type f) > /tmp/x86_files.txt
           sort -u /tmp/arm_files.txt /tmp/x86_files.txt > /tmp/all_files.txt
@@ -477,19 +532,19 @@ jobs:
             if [ -f "$arm_file" ] && [ -f "$x86_file" ]; then
               if file "$arm_file" | grep -q 'Mach-O'; then
                 if ! lipo -create "$arm_file" "$x86_file" \
-                    -output "dist/${dist}/lib/${rel}" 2>/dev/null; then
-                  echo "::warning::lipo結合に失敗、arm64版を入れる: ${rel}"
-                  cp "$arm_file" "dist/${dist}/lib/${rel}"
+                    -output "dist/${dist}/lib/${rel}"; then
+                  echo "::error::lipo結合に失敗: ${rel}"
+                  exit 1
                 fi
               else
                 # .cache等のデータファイルはarm64側を使う(パスは後で置換)
                 cp "$arm_file" "dist/${dist}/lib/${rel}"
               fi
             elif [ -f "$arm_file" ]; then
-              echo "::warning::arm64にしか無い: ${rel}"
+              echo "arm64のみ (参照側に存在するので実害なし): ${rel}"
               cp "$arm_file" "dist/${dist}/lib/${rel}"
             else
-              echo "::warning::x86_64にしか無い: ${rel}"
+              echo "x86_64のみ (参照側に存在するので実害なし): ${rel}"
               cp "$x86_file" "dist/${dist}/lib/${rel}"
             fi
           done < /tmp/all_files.txt
@@ -499,6 +554,68 @@ jobs:
               -e "s|${arm_prefix}/lib|@EXE_DIR@/lib|g" \
               -e "s|${x86_prefix}/lib|@EXE_DIR@/lib|g" {} +
           echo "本体のアーキテクチャ: $(lipo -info "dist/${dist}/rumichat")"
+          # 参照検証: 全Mach-Oについて、archごとに
+          # @executable_path/../Resources/lib/... の参照先が存在し、
+          # そのarchを含むことを確かめる。ビルド環境の絶対パス参照が
+          # 残っていたら落とす。loaders.cache / immodules.cacheが
+          # 参照するモジュールは両arch入り (Fat) であることも確かめる
+          DIST_DIR="dist/${dist}" python3 - <<'PY'
+          import os, re, subprocess, sys
+          dist = os.environ["DIST_DIR"]
+          lib = os.path.join(dist, "lib")
+          errors = []
+          def archs(path):
+              out = subprocess.run(["lipo", "-info", path],
+                                   capture_output=True, text=True)
+              if out.returncode != 0:
+                  return []
+              found = []
+              for arch in ("arm64", "x86_64"):
+                  if arch in out.stdout:
+                      found.append(arch)
+              return found
+          def refs(path, arch):
+              out = subprocess.run(["otool", "-arch", arch, "-L", path],
+                                   capture_output=True, text=True)
+              result = []
+              for line in out.stdout.splitlines()[1:]:
+                  result.append(line.strip().split(" (")[0])
+              return result
+          targets = [os.path.join(dist, "rumichat")]
+          for root, _dirs, files in os.walk(lib):
+              for name in files:
+                  if name.endswith((".dylib", ".so")):
+                      targets.append(os.path.join(root, name))
+          for target in sorted(targets):
+              for arch in archs(target):
+                  for ref in refs(target, arch):
+                      if ref.startswith("@executable_path/../Resources/lib/"):
+                          rel = ref[len("@executable_path/../Resources/lib/"):]
+                          dest = os.path.join(lib, rel)
+                          if not os.path.isfile(dest):
+                              errors.append(f"{target} ({arch}): 参照先が無い {ref}")
+                          elif arch not in archs(dest):
+                              errors.append(f"{target} ({arch}): 参照先に{arch}が無い {ref}")
+                      elif ref.startswith(("/opt/homebrew/", "/Users/runner/")):
+                          errors.append(f"{target} ({arch}): ビルド環境のパス参照が残っている {ref}")
+          for cache in ("gdk-pixbuf-2.0/2.10.0/loaders.cache",
+                        "gtk-3.0/3.0.0/immodules.cache"):
+              cache_path = os.path.join(lib, cache)
+              if not os.path.isfile(cache_path):
+                  continue
+              text = open(cache_path, errors="ignore").read()
+              for rel in re.findall(r"@EXE_DIR@/lib/([^\"]+)", text):
+                  dest = os.path.join(lib, rel)
+                  if not os.path.isfile(dest):
+                      errors.append(f"{cache}: 参照先が無い {rel}")
+                  elif set(archs(dest)) != {"arm64", "x86_64"}:
+                      errors.append(f"{cache}: Fatでない {rel} {archs(dest)}")
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}")
+              sys.exit(1)
+          print("参照検証OK")
+          PY
 
           # ---- GTK実行時データ (arch非依存なのでarm64側から取る) ----
           # dylibだけ同梱しても、Homebrewの無い環境では
