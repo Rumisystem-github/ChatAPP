@@ -327,6 +327,7 @@ jobs:
           gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
           PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
           OPENSSL_DIR="${openssl_prefix}" \
+          OPENSSL_STATIC=0 \
           OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
           OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
             cargo test --locked --target aarch64-apple-darwin
@@ -344,10 +345,13 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,-headerpad_max_install_names"
         run: |
           set -euo pipefail
-          # OpenSSLは両archとも3系に揃える。違う版を掴んだら落とす
+          # OpenSSLは両archとも3系の動的リンクに揃える
+          # (OPENSSL_STATIC=0。指定しないとarm64だけ静的リンクになる)。
+          # 違う版を掴んだら落とす
           check_openssl() {
             echo "OpenSSL参照 ($1):"
             otool -L "$1" | grep -E 'lib(ssl|crypto)\.' || true
+            nm "$1" 2>/dev/null | grep -i 'ssl_connect' | head -3 || true
             if otool -L "$1" | grep -Eq 'lib(ssl|crypto)\.4\.dylib'; then
               echo "::error::OpenSSL 4系にリンクしています: $1"
               exit 1
@@ -369,6 +373,7 @@ jobs:
           gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
           PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
           OPENSSL_DIR="${openssl_prefix}" \
+          OPENSSL_STATIC=0 \
           OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
           OPENSSL_INCLUDE_DIR="${openssl_prefix}/include" \
             cargo build --release --locked --target aarch64-apple-darwin
@@ -380,6 +385,7 @@ jobs:
           PKG_CONFIG=/opt/homebrew/bin/pkg-config \
           PKG_CONFIG_PATH="${conda_prefix}/lib/pkgconfig:${conda_prefix}/share/pkgconfig" \
           OPENSSL_DIR="${conda_prefix}" \
+          OPENSSL_STATIC=0 \
           OPENSSL_LIB_DIR="${conda_prefix}/lib" \
           OPENSSL_INCLUDE_DIR="${conda_prefix}/include" \
           CC_x86_64_apple_darwin="clang -arch x86_64" \
