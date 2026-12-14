@@ -827,11 +827,28 @@ impl App {
 		} else {
 			message_head_text(&who, &row.create_at, now_epoch())
 		};
-		row.head.set_text(&head);
+		if row.head.selection_bounds().is_none() {
+			row.head.set_text(&head);
+		}
 	}
 }
 
 //---------- メッセージ行 ----------
+//文字選択を解除する
+fn clear_label_selection(label: &gtk::Label) {
+	label.select_region(0, 0);
+}
+
+//選択可能にして、フォーカスが外れたら選択を解除する。
+//他の場所をクリックしたときに選択が残らないようにするため
+fn make_label_selectable(label: &gtk::Label) {
+	label.set_selectable(true);
+	label.connect_focus_out_event(|label, _| {
+		clear_label_selection(label);
+		glib::Propagation::Proceed
+	});
+}
+
 fn make_message_row(
 	app: &SharedApp,
 	message_id: i64,
@@ -857,6 +874,7 @@ fn make_message_row(
 	separator.set_halign(gtk::Align::Center);
 	separator.set_margin_top(7);
 	separator.set_margin_bottom(7);
+	make_label_selectable(&separator);
 	//show_allで勝手に表示されないようにする
 	separator.set_no_show_all(true);
 	separator.hide();
@@ -865,11 +883,12 @@ fn make_message_row(
 	let head = gtk::Label::new(Some(&head_text));
 	head.set_halign(gtk::Align::Start);
 	head.set_ellipsize(pango::EllipsizeMode::End);
+	make_label_selectable(&head);
 	let body = gtk::Label::new(None);
 	body.set_line_wrap(true);
 	//空白の無い長文・長いURLでも途中で折り返す
 	body.set_line_wrap_mode(pango::WrapMode::WordChar);
-	body.set_selectable(true);
+	make_label_selectable(&body);
 	body.set_markup(&build_message_markup(text));
 	body.set_halign(gtk::Align::Start);
 	let window_weak = app.borrow().window.downgrade();
@@ -3210,6 +3229,22 @@ fn build_ui_and_run(
 	}));
 
 	//シグナル接続
+	//他の場所をクリックしたら文字選択を解除する。
+	//クリック先のラベル自身の選択は残す(選択開始を邪魔しないため)
+	let app_clear_selection = app.clone();
+	window.connect_button_press_event(move |_, event| {
+		if let Ok(borrowed) = app_clear_selection.try_borrow() {
+			let event_window = event.window();
+			for row in &borrowed.rows {
+				for label in [&row.separator, &row.head, &row.body] {
+					if label.window() != event_window {
+						clear_label_selection(label);
+					}
+				}
+			}
+		}
+		glib::Propagation::Proceed
+	});
 	let app_send = app.clone();
 	send_button.connect_clicked(move |_| on_send(&app_send));
 	let app_entry = app.clone();
@@ -3305,7 +3340,9 @@ fn build_ui_and_run(
 						&row.create_at,
 						now,
 					);
-					if row.head.text().as_str() != head {
+					if row.head.text().as_str() != head
+						&& row.head.selection_bounds().is_none()
+					{
 						row.head.set_text(&head);
 					}
 				}
