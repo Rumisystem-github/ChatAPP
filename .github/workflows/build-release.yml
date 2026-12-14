@@ -352,7 +352,14 @@ jobs:
               echo "::error::OpenSSL 4系にリンクしています: $1"
               exit 1
             fi
-            if ! otool -L "$1" | grep -q 'libssl\.3\.dylib'; then
+            if otool -L "$1" | grep -q 'libssl\.3\.dylib'; then
+              echo "OpenSSL 3系に動的リンク: $1"
+            elif ! otool -L "$1" | grep -q 'libssl\.' \
+                && nm "$1" 2>/dev/null | grep -q 'SSL_connect'; then
+              # Homebrewのopenssl@3は静的ライブラリもあり、
+              # そちらが選ばれる場合がある。ヘッダと実体が同じ@3なので問題なし
+              echo "OpenSSL 3系に静的リンク: $1"
+            else
               echo "::error::libssl.3.dylibにリンクしていません: $1"
               exit 1
             fi
