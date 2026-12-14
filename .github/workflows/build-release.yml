@@ -741,11 +741,11 @@ jobs:
           set -euo pipefail
           ls dist/*
           # 自動生成ノートは見出しが英語のため、日本語に置換して使う
+          # 「新しい貢献者」の枠は不要なため除く
           gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
             -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" --jq .body \
+            | awk '/^## New Contributors$/{skip=1} /^\*\*Full Changelog\*\*:/{skip=0} skip==0' \
             | sed -e "s/^## What's Changed$/## 変更内容/" \
-                  -e "s/^## New Contributors$/## 新しい貢献者/" \
-                  -e "s/ made their first contribution in / が初めて貢献しました: /" \
                   -e "s/^\*\*Full Changelog\*\*:/**全ての変更**:/" \
             > release-notes.md
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
