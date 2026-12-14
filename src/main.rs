@@ -23,6 +23,7 @@ enum Job {
 	DmList(ApiResult),
 	GroupList(ApiResult),
 	RoomList(i64, ApiResult),
+	GroupUserList(i64, u64, ApiResult),
 	History(u64, i64, bool, ApiResult),
 	MessageDetail(i64, ApiResult),
 	Send(i64, ApiResult),
@@ -55,6 +56,12 @@ struct GroupEntry {
 struct RoomEntry {
 	id: i64,
 	name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GroupUserEntry {
+	user_id: i64,
+	is_online: bool,
 }
 
 struct MessageRow {
@@ -103,6 +110,8 @@ struct App {
 	left_list: gtk::ListBox,
 	left_header: gtk::Label,
 	chat_title: gtk::Label,
+	member_icon_scroll: gtk::ScrolledWindow,
+	member_icon_box: gtk::Box,
 	msg_list: gtk::ListBox,
 	msg_scroll: gtk::ScrolledWindow,
 	right_stack: gtk::Stack,
@@ -114,6 +123,11 @@ struct App {
 	dm_list_data: Vec<DmEntry>,
 	group_list_data: Vec<GroupEntry>,
 	room_list_data: Vec<RoomEntry>,
+	group_user_list_data: Vec<GroupUserEntry>,
+	group_user_loading: bool,
+	group_user_fetch_serial: u64,
+	//一覧取得中に届いたUSER_STATUS。一覧応答より新しいので応答へ上書きする
+	pending_user_status: HashMap<(i64, i64), bool>,
 	current_is_home: bool,
 	current_group_id: i64,
 	current_room_id: Option<i64>,
@@ -173,6 +187,67 @@ fn value_text(value: Option<&Value>) -> Option<String> {
 fn text_is_blank(text: &str) -> bool {
 	text.chars()
 		.all(|c| c.is_whitespace() || c == '\u{3000}')
+}
+
+//GET /api/group/{ID}/user のUSER一覧を読む。参加順を保ち、重複は最初のものを残す。
+//USERが無い古い応答では互換用のUSER_ID配列をオフライン扱いで読む
+fn parse_group_user_list(root: &Value) -> Vec<GroupUserEntry> {
+	let mut user_list: Vec<GroupUserEntry> = Vec::new();
+	if let Some(array) = root.get("USER").and_then(|v| v.as_array()) {
+		for item in array {
+			if let Some(user_id) = value_i64(item.get("USER_ID")) {
+				if user_list.iter().any(|user| user.user_id == user_id) == false {
+					user_list.push(GroupUserEntry {
+						user_id,
+						is_online: item
+							.get("IS_ONLINE")
+							.and_then(|v| v.as_bool())
+							.unwrap_or(false),
+					});
+				}
+			}
+		}
+		return user_list;
+	}
+	if let Some(array) = root.get("USER_ID").and_then(|v| v.as_array()) {
+		for item in array {
+			if let Some(user_id) = item.as_i64() {
+				if user_list.iter().any(|user| user.user_id == user_id) == false {
+					user_list.push(GroupUserEntry {
+						user_id,
+						is_online: false,
+					});
+				}
+			}
+		}
+	}
+	user_list
+}
+
+//USER_STATUS EVENTから(グループID, ユーザーID, オンラインか)を読む
+fn parse_user_status_event(frame: &Value) -> Option<(i64, i64, bool)> {
+	let group_id = frame
+		.get("GROUP")
+		.and_then(|group| value_i64(group.get("ID")))?;
+	let user = frame.get("USER")?;
+	let user_id = value_i64(user.get("ID"))?;
+	let is_online = user.get("IS_ONLINE").and_then(|v| v.as_bool())?;
+	Some((group_id, user_id, is_online))
+}
+
+fn apply_user_status(
+	user_list: &mut Vec<GroupUserEntry>,
+	user_id: i64,
+	is_online: bool,
+) {
+	if let Some(user) = user_list.iter_mut().find(|user| user.user_id == user_id) {
+		user.is_online = is_online;
+	} else {
+		user_list.push(GroupUserEntry {
+			user_id,
+			is_online,
+		});
+	}
 }
 
 //---------- メッセージ見出しの時刻 ----------
@@ -737,6 +812,7 @@ impl App {
 			self.self_icon.set_from_pixbuf(Some(&self_pixbuf));
 		}
 		self.rebuild_left_list();
+		self.rebuild_member_icons();
 	}
 
 	fn update_row_head(&self, row: &MessageRow) {
@@ -1161,6 +1237,37 @@ fn refresh_room_list(app: &SharedApp, group_id: i64) {
 	});
 }
 
+fn refresh_group_user_list(app: &SharedApp, group_id: i64) {
+	let serial = {
+		let mut borrowed = app.borrow_mut();
+		if borrowed.current_is_home || borrowed.current_group_id != group_id {
+			return;
+		}
+		borrowed.group_user_fetch_serial += 1;
+		borrowed.group_user_loading = true;
+		//取得開始前の変化はサーバー側の応答に含まれるはずなので、
+		//開始後に届いたUSER_STATUSだけを応答へ上書きする
+		borrowed
+			.pending_user_status
+			.retain(|(pending_group_id, _), _| *pending_group_id != group_id);
+		borrowed.rebuild_member_icons();
+		borrowed.group_user_fetch_serial
+	};
+	spawn_job(app, move |config, auth| {
+		Job::GroupUserList(
+			group_id,
+			serial,
+			chat_api(
+				config,
+				auth,
+				"GET",
+				&format!("/api/group/{}/user", group_id),
+				None,
+			),
+		)
+	});
+}
+
 fn load_history(app: &SharedApp, initial: bool) {
 	let (room_id, generation, before_id) = {
 		let mut borrowed = app.borrow_mut();
@@ -1210,6 +1317,7 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 		borrowed.chat_title.set_text(title);
 		borrowed.right_stack.set_visible_child_name("chat");
 		borrowed.rebuild_left_list();
+		borrowed.rebuild_member_icons();
 	}
 	load_history(app, true);
 }
@@ -1548,15 +1656,35 @@ fn commit_editing(app: &SharedApp) {
 
 //---------- ストリーミングEVENT ----------
 fn handle_stream_event(app: &SharedApp, frame: &Value) {
-	if app.borrow().loading_initial {
-		app.borrow_mut().pending_event_list.push(frame.clone());
-		return;
-	}
 	let event_name = frame
 		.get("EVENT")
 		.and_then(|v| v.as_str())
 		.unwrap_or("")
 		.to_string();
+	//オンライン状態は履歴読み込み中でも遅らせず反映する。
+	//一覧取得中に届いた分はpendingへ残し、応答より新しい状態として上書きする
+	if event_name == "USER_STATUS" {
+		if let Some((group_id, user_id, is_online)) = parse_user_status_event(frame) {
+			let mut borrowed = app.borrow_mut();
+			if borrowed.current_is_home == false && borrowed.current_group_id == group_id {
+				borrowed
+					.pending_user_status
+					.insert((group_id, user_id), is_online);
+				apply_user_status(
+					&mut borrowed.group_user_list_data,
+					user_id,
+					is_online,
+				);
+				borrowed.ensure_profile(user_id);
+				borrowed.rebuild_member_icons();
+			}
+		}
+		return;
+	}
+	if app.borrow().loading_initial {
+		app.borrow_mut().pending_event_list.push(frame.clone());
+		return;
+	}
 	let room_id = frame
 		.get("ROOM")
 		.and_then(|room| value_i64(room.get("ID")));
@@ -1758,6 +1886,60 @@ impl App {
 		self.left_rebuilding.set(false);
 	}
 
+	fn rebuild_member_icons(&self) {
+		for child in self.member_icon_box.children() {
+			self.member_icon_box.remove(&child);
+		}
+		//グループ部屋を開いているときだけ、部屋名の横にメンバーアイコンを並べる。
+		//DMとグループ未選択（部屋未選択）では出さない
+		if self.current_is_home || self.current_room_id.is_none() {
+			self.member_icon_scroll.hide();
+			return;
+		}
+		if self.group_user_list_data.is_empty() {
+			if self.group_user_loading {
+				let label = gtk::Label::new(Some("メンバー読み込み中…"));
+				label.set_valign(gtk::Align::Center);
+				self.member_icon_box.pack_start(&label, false, false, 0);
+			}
+		} else {
+			//参加順のまま並べる。オフラインはアイコンを薄くし、
+			//右下の状態ドットとツールチップでも分かるようにする
+			for user in &self.group_user_list_data {
+				let overlay = gtk::Overlay::new();
+				let icon = gtk::Image::from_pixbuf(Some(&self.icon_pixbuf(user.user_id, 28)));
+				if user.is_online == false {
+					icon.set_opacity(0.35);
+				}
+				overlay.add(&icon);
+				let status_dot = gtk::Label::new(None);
+				status_dot.set_markup(if user.is_online {
+					"<span foreground=\"#2EAD33\" size=\"8000\">●</span>"
+				} else {
+					"<span foreground=\"#999999\" size=\"8000\">●</span>"
+				});
+				status_dot.set_halign(gtk::Align::End);
+				status_dot.set_valign(gtk::Align::End);
+				overlay.add_overlay(&status_dot);
+				overlay.set_overlay_pass_through(&status_dot, true);
+				let tooltip = format!(
+					"{}（{}）",
+					self.display_name(user.user_id),
+					if user.is_online {
+						"オンライン"
+					} else {
+						"オフライン"
+					}
+				);
+				icon.set_tooltip_text(Some(&tooltip));
+				overlay.set_tooltip_text(Some(&tooltip));
+				self.member_icon_box.pack_start(&overlay, false, false, 0);
+			}
+		}
+		self.member_icon_scroll.show();
+		self.member_icon_box.show_all();
+	}
+
 	fn rebuild_group_bar(&self, app: &SharedApp) {
 		for child in self.group_bar.children() {
 			self.group_bar.remove(&child);
@@ -1822,9 +2004,14 @@ fn select_home(app: &SharedApp) {
 		borrowed.current_is_home = true;
 		borrowed.current_room_id = None;
 		borrowed.room_generation += 1;
+		borrowed.group_user_list_data.clear();
+		borrowed.group_user_loading = false;
+		borrowed.group_user_fetch_serial += 1;
+		borrowed.pending_user_status.clear();
 		clear_message_list(&mut borrowed);
 		borrowed.right_stack.set_visible_child_name("home");
 		borrowed.rebuild_left_list();
+		borrowed.rebuild_member_icons();
 		borrowed.rebuild_group_bar(app);
 	}
 	refresh_dm_list(app);
@@ -1839,12 +2026,16 @@ fn select_group(app: &SharedApp, group_id: i64) {
 		borrowed.current_room_id = None;
 		borrowed.room_generation += 1;
 		borrowed.room_list_data.clear();
+		borrowed.group_user_list_data.clear();
+		borrowed.group_user_loading = true;
 		clear_message_list(&mut borrowed);
 		borrowed.right_stack.set_visible_child_name("empty");
 		borrowed.rebuild_left_list();
+		borrowed.rebuild_member_icons();
 		borrowed.rebuild_group_bar(app);
 	}
 	refresh_room_list(app, group_id);
+	refresh_group_user_list(app, group_id);
 }
 
 fn show_create_menu(app: &SharedApp, button: &gtk::Button) {
@@ -2029,6 +2220,55 @@ fn handle_job(app: &SharedApp, job: Job) {
 			}
 			Err(detail) => show_error(&app.borrow(), &detail),
 		},
+		Job::GroupUserList(group_id, serial, result) => {
+			let is_current = {
+				let borrowed = app.borrow();
+				borrowed.current_is_home == false
+					&& borrowed.current_group_id == group_id
+					&& borrowed.group_user_fetch_serial == serial
+			};
+			if is_current == false {
+				return;
+			}
+			match result {
+				Ok(root) => {
+					let mut borrowed = app.borrow_mut();
+					let mut user_list = parse_group_user_list(&root);
+					//取得中に届いたUSER_STATUSは応答より新しい
+					let pending_list: Vec<(i64, bool)> = borrowed
+						.pending_user_status
+						.iter()
+						.filter(|((pending_group_id, _), _)| *pending_group_id == group_id)
+						.map(|((_, user_id), is_online)| (*user_id, *is_online))
+						.collect();
+					for (user_id, is_online) in pending_list {
+						apply_user_status(&mut user_list, user_id, is_online);
+					}
+					borrowed
+						.pending_user_status
+						.retain(|(pending_group_id, _), _| *pending_group_id != group_id);
+					borrowed.group_user_list_data = user_list;
+					borrowed.group_user_loading = false;
+					let user_id_list: Vec<i64> = borrowed
+						.group_user_list_data
+						.iter()
+						.map(|user| user.user_id)
+						.collect();
+					for user_id in user_id_list {
+						borrowed.ensure_profile(user_id);
+					}
+					borrowed.rebuild_member_icons();
+				}
+				Err(detail) => {
+					{
+						let mut borrowed = app.borrow_mut();
+						borrowed.group_user_loading = false;
+						borrowed.rebuild_member_icons();
+					}
+					show_error(&app.borrow(), &detail);
+				}
+			}
+		}
 		Job::History(generation, room_id, initial, result) => {
 			{
 				let mut borrowed = app.borrow_mut();
@@ -2688,14 +2928,30 @@ fn build_ui_and_run(
 	right_stack.add_named(&empty_pane, "empty");
 	//チャットペイン
 	let chat_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	let chat_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
 	let chat_title = gtk::Label::new(Some(""));
 	chat_title.set_widget_name("chat-title");
 	chat_title.set_halign(gtk::Align::Start);
+	chat_title.set_valign(gtk::Align::Center);
 	chat_title.set_ellipsize(pango::EllipsizeMode::End);
+	chat_title.set_max_width_chars(24);
 	chat_title.set_margin_start(14);
 	chat_title.set_margin_top(6);
 	chat_title.set_margin_bottom(6);
-	chat_pane.pack_start(&chat_title, false, false, 0);
+	chat_header.pack_start(&chat_title, false, false, 0);
+	//グループ部屋のときだけ部屋名の横にメンバーアイコンを並べる。
+	//人数が多いときは横スクロールで見る
+	let member_icon_scroll =
+		gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+	member_icon_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+	member_icon_scroll.set_valign(gtk::Align::Center);
+	let member_icon_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+	member_icon_box.set_margin_top(4);
+	member_icon_box.set_margin_bottom(4);
+	member_icon_box.set_margin_end(8);
+	member_icon_scroll.add(&member_icon_box);
+	chat_header.pack_start(&member_icon_scroll, true, true, 0);
+	chat_pane.pack_start(&chat_header, false, false, 0);
 	chat_pane.pack_start(
 		&gtk::Separator::new(gtk::Orientation::Horizontal),
 		false,
@@ -2735,6 +2991,8 @@ fn build_ui_and_run(
 		left_list: left_list.clone(),
 		left_header,
 		chat_title,
+		member_icon_scroll,
+		member_icon_box,
 		msg_list,
 		msg_scroll: msg_scroll.clone(),
 		right_stack,
@@ -2746,6 +3004,10 @@ fn build_ui_and_run(
 		dm_list_data: Vec::new(),
 		group_list_data: Vec::new(),
 		room_list_data: Vec::new(),
+		group_user_list_data: Vec::new(),
+		group_user_loading: false,
+		group_user_fetch_serial: 0,
+		pending_user_status: HashMap::new(),
 		current_is_home: true,
 		current_group_id: 0,
 		current_room_id: None,
@@ -2903,6 +3165,18 @@ fn build_ui_and_run(
 				StreamMessage::Reconnected => {
 					refresh_dm_list(&app_poll);
 					refresh_group_list(&app_poll);
+					//切断中に変わったオンライン状態を取り直して同期する
+					let current_group_id = {
+						let borrowed = app_poll.borrow();
+						if borrowed.current_is_home {
+							None
+						} else {
+							Some(borrowed.current_group_id)
+						}
+					};
+					if let Some(group_id) = current_group_id {
+						refresh_group_user_list(&app_poll, group_id);
+					}
 					if app_poll.borrow().current_room_id.is_some() {
 						//切断中の新着を取り直す(oldestは表示中のまま保持する)
 						load_history(&app_poll, true);
@@ -2923,11 +3197,14 @@ fn build_ui_and_run(
 		let mut borrowed = app.borrow_mut();
 		borrowed.ensure_profile(self_user_id);
 		borrowed.rebuild_left_list();
+		borrowed.rebuild_member_icons();
 		borrowed.rebuild_group_bar(&app);
 	}
 	refresh_dm_list(&app);
 	refresh_group_list(&app);
 	window.show_all();
+	//show_allでホームでもメンバーアイコン列が出てしまうので、表示後に隠し直す
+	app.borrow().rebuild_member_icons();
 	gtk::main();
 }
 
@@ -3026,5 +3303,109 @@ mod tests {
 			"2027年12月25日"
 		);
 		assert_eq!(row_date_text("", 0), "");
+	}
+
+	#[test]
+	fn group_user_list_parse() {
+		let root = net::dict_of(vec![
+			(
+				"USER_ID",
+				Value::Array(vec![Value::I64(10), Value::I64(20)]),
+			),
+			(
+				"USER",
+				Value::Array(vec![
+					net::dict_of(vec![
+						("USER_ID", Value::I64(10)),
+						("IS_ONLINE", Value::Bool(true)),
+					]),
+					net::dict_of(vec![
+						("USER_ID", Value::I64(20)),
+						("IS_ONLINE", Value::Bool(false)),
+					]),
+					//重複は最初のものを残す
+					net::dict_of(vec![
+						("USER_ID", Value::I64(10)),
+						("IS_ONLINE", Value::Bool(false)),
+					]),
+				]),
+			),
+		]);
+		assert_eq!(
+			parse_group_user_list(&root),
+			vec![
+				GroupUserEntry {
+					user_id: 10,
+					is_online: true,
+				},
+				GroupUserEntry {
+					user_id: 20,
+					is_online: false,
+				},
+			]
+		);
+
+		//USERが無い古い応答はUSER_ID配列をオフライン扱いで読む
+		let old_root = net::dict_of(vec![(
+			"USER_ID",
+			Value::Array(vec![Value::I64(30), Value::I32(40)]),
+		)]);
+		assert_eq!(
+			parse_group_user_list(&old_root),
+			vec![
+				GroupUserEntry {
+					user_id: 30,
+					is_online: false,
+				},
+				GroupUserEntry {
+					user_id: 40,
+					is_online: false,
+				},
+			]
+		);
+	}
+
+	#[test]
+	fn user_status_event_parse_and_apply() {
+		let frame = net::dict_of(vec![
+			("TYPE", Value::String("EVENT".to_string())),
+			("EVENT", Value::String("USER_STATUS".to_string())),
+			(
+				"GROUP",
+				net::dict_of(vec![("ID", Value::I64(100))]),
+			),
+			(
+				"USER",
+				net::dict_of(vec![
+					("ID", Value::I64(10)),
+					("IS_ONLINE", Value::Bool(false)),
+				]),
+			),
+		]);
+		assert_eq!(parse_user_status_event(&frame), Some((100, 10, false)));
+		assert_eq!(
+			parse_user_status_event(&net::dict_of(vec![])),
+			None
+		);
+
+		let mut user_list = vec![GroupUserEntry {
+			user_id: 10,
+			is_online: true,
+		}];
+		apply_user_status(&mut user_list, 10, false);
+		apply_user_status(&mut user_list, 20, true);
+		assert_eq!(
+			user_list,
+			vec![
+				GroupUserEntry {
+					user_id: 10,
+					is_online: false,
+				},
+				GroupUserEntry {
+					user_id: 20,
+					is_online: true,
+				},
+			]
+		);
 	}
 }
