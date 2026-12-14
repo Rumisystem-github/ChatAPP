@@ -1,0 +1,301 @@
+# master / develop への push で Linux / macOS / Windows 向けにビルドし、
+# develop は「バージョン+コミットID」のPreRelease、
+# master は「バージョン」のLatestリリースを発行する。
+# masterで同バージョンのタグが既にあれば何もしない(ビルドもしない)。
+name: build-release
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+
+permissions:
+  contents: read
+
+# リリース発行の競合を避けるため、同じブランチの実行は直列化する
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      should_build: ${{ steps.plan.outputs.should_build }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      make_latest: ${{ steps.plan.outputs.make_latest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: バージョンとタグを決める
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Cargo.tomlのバージョンが不正です: $version"
+            exit 1
+          fi
+
+          branch="${GITHUB_REF_NAME}"
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          should_build=true
+          if [ "$branch" = "develop" ]; then
+            tag="v${version}-${short_sha}"
+            prerelease=true
+            make_latest=false
+          elif [ "$branch" = "master" ]; then
+            tag="v${version}"
+            prerelease=false
+            make_latest=true
+          else
+            echo "::error::対象外のブランチです: $branch"
+            exit 1
+          fi
+
+          # 既存タグの確認
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            if [ "$branch" = "master" ]; then
+              # 同バージョン登録済みなので何もしない
+              echo "タグ ${tag} が既にあるため、ビルドもリリースも行いません"
+              should_build=false
+            else
+              # developの再実行(同一コミット)なら既存リリースを更新する。
+              # 別コミットを指していたら短縮IDの衝突なので止める
+              tagged_sha="$(git rev-list -n 1 "$tag")"
+              if [ "$tagged_sha" != "$GITHUB_SHA" ]; then
+                echo "::error::タグ ${tag} が別コミット ${tagged_sha} を指しています"
+                exit 1
+              fi
+              echo "タグ ${tag} が同一コミットにあるため、既存のPreReleaseを更新します"
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "should_build=${should_build}"
+            echo "prerelease=${prerelease}"
+            echo "make_latest=${make_latest}"
+          } >> "$GITHUB_OUTPUT"
+          echo "branch=${branch} version=${version} tag=${tag} should_build=${should_build}"
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: macos-arm64
+            os: macos-latest
+          - name: windows-x86_64
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---- OSごとの依存(GTK3 / OpenSSL) ----
+      - name: 依存を入れる (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libssl-dev
+
+      - name: 依存を入れる (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+          # gtk+3 / openssl@3 はHomebrewのkeg-only等があるため、
+          # pkg-configとopensslクレートの向き先を明示する
+        run: |
+          set -euo pipefail
+          brew install gtk+3 openssl@3 pkg-config dylibbundler
+          openssl_prefix="$(brew --prefix openssl@3)"
+          gtk_prefix="$(brew --prefix gtk+3)"
+          {
+            echo "PKG_CONFIG_PATH=${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pkgconfig"
+            echo "OPENSSL_DIR=${openssl_prefix}"
+            echo "OPENSSL_LIB_DIR=${openssl_prefix}/lib"
+            echo "OPENSSL_INCLUDE_DIR=${openssl_prefix}/include"
+          } >> "$GITHUB_ENV"
+
+      - name: 依存を入れる (Windows / MSYS2 MINGW64)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gtk3
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-gcc
+            zip
+
+      - name: Rustを入れる (Linux / macOS)
+        if: runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rustを入れる (Windows)
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      # ---- ビルド ----
+      - name: ビルド (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: ビルド (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          PKG_CONFIG_PATH: /mingw64/lib/pkgconfig:/mingw64/share/pkgconfig
+          OPENSSL_DIR: /mingw64
+          OPENSSL_LIB_DIR: /mingw64/lib
+          OPENSSL_INCLUDE_DIR: /mingw64/include
+        run: |
+          set -euo pipefail
+          # rustupで入れたcargoをMSYS2シェルから見えるようにする
+          cargo_bin="$(cygpath -u "${USERPROFILE:-C:\\Users\\runneradmin}")/.cargo/bin"
+          export PATH="${cargo_bin}:${PATH}"
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+
+      # ---- 成果物を固める ----
+      - name: 成果物を固める (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dist="rumichat-${TAG}-linux-x86_64"
+          mkdir -p "dist/${dist}"
+          cp target/release/rumichat "dist/${dist}/"
+          cp icon.png rumichat.desktop README.md LICENSE "dist/${dist}/"
+          # GTK3 / OpenSSLは実行環境のシステムライブラリを使う
+          tar -czf "dist/${dist}.tar.gz" -C dist "${dist}"
+          rm -rf "dist/${dist}"
+
+      - name: 成果物を固める (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dist="rumichat-${TAG}-macos-arm64"
+          mkdir -p "dist/${dist}/lib"
+          cp target/release/rumichat "dist/${dist}/"
+          cp icon.png README.md LICENSE "dist/${dist}/"
+          # Homebrewのdylibを同梱し、@executable_path/lib を参照させる
+          dylibbundler -od -b \
+            -x "dist/${dist}/rumichat" \
+            -d "dist/${dist}/lib" \
+            -p '@executable_path/lib/'
+          tar -czf "dist/${dist}.tar.gz" -C dist "${dist}"
+          rm -rf "dist/${dist}"
+
+      - name: 成果物を固める (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dist="rumichat-${TAG}-windows-x86_64"
+          mkdir -p "dist/${dist}"
+          cp target/x86_64-pc-windows-gnu/release/rumichat.exe "dist/${dist}/"
+          cp icon.png README.md LICENSE "dist/${dist}/"
+
+          # 依存DLLを再帰的に集める(/mingw64/bin 配下のものだけ)
+          # 新しく増えなくなるまで繰り返す
+          while :; do
+            before="$(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
+            for file in "dist/${dist}/rumichat.exe" "dist/${dist}"/*.dll; do
+              [ -e "$file" ] || continue
+              ldd "$file" 2>/dev/null \
+                | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\/mingw64\/bin\/.*\.dll$/) print $i }' \
+                | while read -r dll; do
+                    cp -n "$dll" "dist/${dist}/" || true
+                  done
+            done
+            after="$(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
+            if [ "$before" = "$after" ]; then
+              break
+            fi
+          done
+          echo "同梱DLL数: $(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
+
+          # GTK実行時データ(スキーマ・pixbufローダー・アイコン・テーマ設定)
+          mkdir -p "dist/${dist}/share/glib-2.0/schemas"
+          cp /mingw64/share/glib-2.0/schemas/gschemas.compiled \
+            "dist/${dist}/share/glib-2.0/schemas/"
+          mkdir -p "dist/${dist}/lib"
+          cp -r /mingw64/lib/gdk-pixbuf-2.0 "dist/${dist}/lib/"
+          # loaders.cache内の絶対パスを相対に直す
+          find "dist/${dist}/lib/gdk-pixbuf-2.0" -name 'loaders.cache' \
+            -exec sed -i 's|/mingw64/lib/gdk-pixbuf-2.0|lib/gdk-pixbuf-2.0|g' {} +
+          if [ -d /mingw64/share/icons/Adwaita ]; then
+            mkdir -p "dist/${dist}/share/icons"
+            cp -r /mingw64/share/icons/Adwaita "dist/${dist}/share/icons/"
+            cp -r /mingw64/share/icons/hicolor "dist/${dist}/share/icons/" || true
+          fi
+          mkdir -p "dist/${dist}/etc/gtk-3.0"
+          if [ -f /mingw64/etc/gtk-3.0/settings.ini ]; then
+            cp /mingw64/etc/gtk-3.0/settings.ini "dist/${dist}/etc/gtk-3.0/"
+          fi
+
+          (cd dist && zip -qr "${dist}.zip" "${dist}")
+          rm -rf "dist/${dist}"
+
+      - name: 成果物をアップロード
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 成果物を集める
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: リリースを発行
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.prepare.outputs.prerelease }}
+          make_latest: ${{ needs.prepare.outputs.make_latest }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
