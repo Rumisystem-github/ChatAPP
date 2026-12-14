@@ -125,6 +125,9 @@ jobs:
             os: ubuntu-22.04
           - name: macos-arm64
             os: macos-latest
+          - name: macos-x86_64
+            # Intel Mac。macos-13は廃止されたため15-intelを使う
+            os: macos-15-intel
           - name: windows-x86_64
             os: windows-latest
     steps:
@@ -307,9 +310,10 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          MATRIX_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
-          dist="rumichat-${TAG}-macos-arm64"
+          dist="rumichat-${TAG}-${MATRIX_NAME}"
           prefix="$(brew --prefix)"
           mkdir -p "dist/${dist}/lib" "dist/${dist}/share"
           cp target/release/rumichat "dist/${dist}/"
@@ -379,9 +383,14 @@ jobs:
           cp -L "${prefix}/etc/ca-certificates/cert.pem" \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
 
+          # 壊れたシンボリックリンクは同梱前に除く
+          find "dist/${dist}" -type l ! -exec test -e {} \; -delete
+          chmod -R u+w "dist/${dist}/lib"
           # Homebrewのdylibを同梱し、@executable_path/lib を参照させる。
-          # dlopenされるモジュール(.so)の依存も漏らさないよう全部渡す
-          bundle_args=(-od -b -d "dist/${dist}/lib" -p '@executable_path/lib/')
+          # dlopenされるモジュール(.so)の依存も漏らさないよう全部渡す。
+          # -odはdest-dirの中身を全消去するため使わない
+          # (先にコピーしたモジュールまで消えてchmodで落ちる)
+          bundle_args=(-of -cd -b -d "dist/${dist}/lib" -p '@executable_path/lib/')
           bundle_args+=(-x "dist/${dist}/rumichat")
           while IFS= read -r module; do
             bundle_args+=(-x "$module")
