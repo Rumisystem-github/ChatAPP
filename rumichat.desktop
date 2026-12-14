@@ -2,8 +2,8 @@
 Type=Application
 Name=るみチャット
 Comment=るみさーばーのチャットクライアント
-Exec=chat-client
+Exec=rumichat
 Icon=rumichat
 Terminal=false
 Categories=Network;Chat;
-StartupWMClass=chat-client
+StartupWMClass=rumichat

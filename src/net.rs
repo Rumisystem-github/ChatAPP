@@ -23,35 +23,90 @@ pub struct Config {
 
 impl Config {
 	pub fn load() -> Config {
-		let home = std::env::var("HOME").unwrap_or_default();
-		let dir = std::env::var("RUMICHAT_CONFIG_DIR")
-			.unwrap_or_else(|_| format!("{}/.config/rumichat", home));
+		let dir = env_nonempty_os("RUMICHAT_CONFIG_DIR")
+			.map(PathBuf::from)
+			.unwrap_or_else(default_config_dir);
 		Config {
 			account_url: env_url("RUMICHAT_ACCOUNT_URL", "https://account.rumiserver.jp"),
 			chat_url: env_url("RUMICHAT_CHAT_URL", "https://chat.rumiserver.jp"),
 			stream_host: std::env::var("RUMICHAT_STREAM_HOST")
-				.unwrap_or_else(|_| "chat.rumiserver.jp".to_string()),
+				.ok()
+				.filter(|value| value.is_empty() == false)
+				.unwrap_or_else(|| "chat.rumiserver.jp".to_string()),
 			stream_port: std::env::var("RUMICHAT_STREAM_PORT")
 				.ok()
 				.and_then(|v| v.parse().ok())
 				.unwrap_or(3201),
 			stream_tls: std::env::var("RUMICHAT_STREAM_TLS").map(|v| v != "0").unwrap_or(true),
-			config_dir: PathBuf::from(dir),
+			config_dir: dir,
 		}
 	}
 }
 
+fn env_nonempty_os(name: &str) -> Option<std::ffi::OsString> {
+	std::env::var_os(name).filter(|value| value.is_empty() == false)
+}
+
+#[cfg(windows)]
+fn default_config_dir() -> PathBuf {
+	if let Some(app_data) = env_nonempty_os("APPDATA") {
+		return PathBuf::from(app_data).join("rumichat");
+	}
+	if let Some(home) = env_nonempty_os("USERPROFILE") {
+		return PathBuf::from(home)
+			.join("AppData")
+			.join("Roaming")
+			.join("rumichat");
+	}
+	PathBuf::from(".rumichat")
+}
+
+#[cfg(target_os = "macos")]
+fn default_config_dir() -> PathBuf {
+	if let Some(home) = env_nonempty_os("HOME") {
+		let home = PathBuf::from(home);
+		//旧版の~/.config/rumichatを使っていた場合はTOKENを置き去りにしない
+		let legacy = home.join(".config").join("rumichat");
+		if legacy.exists() {
+			return legacy;
+		}
+		return home
+			.join("Library")
+			.join("Application Support")
+			.join("rumichat");
+	}
+	PathBuf::from(".rumichat")
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn default_config_dir() -> PathBuf {
+	if let Some(xdg_config) = env_nonempty_os("XDG_CONFIG_HOME") {
+		let xdg_config = PathBuf::from(xdg_config);
+		//XDG仕様では相対パスは無効
+		if xdg_config.is_absolute() {
+			return xdg_config.join("rumichat");
+		}
+	}
+	if let Some(home) = env_nonempty_os("HOME") {
+		return PathBuf::from(home).join(".config").join("rumichat");
+	}
+	PathBuf::from(".rumichat")
+}
+
 fn env_url(name: &str, default: &str) -> String {
-	let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+	let value = std::env::var(name)
+		.ok()
+		.filter(|value| value.is_empty() == false)
+		.unwrap_or_else(|| default.to_string());
 	value.trim_end_matches('/').to_string()
 }
 
 //---------- 乱数・base64・hex ----------
 pub fn random_bytes(count: usize) -> Vec<u8> {
 	let mut buf = vec![0u8; count];
-	if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-		let _ = file.read_exact(&mut buf);
-	}
+	//Windowsには/dev/urandomが無い。失敗時にゼロ列を認証IDやnonceへ
+	//使う方が危険なので、OpenSSLの乱数生成に失敗したら止める
+	openssl::rand::rand_bytes(&mut buf).expect("乱数生成に失敗");
 	buf
 }
 
@@ -109,6 +164,7 @@ pub fn ed25519_sign(seed: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
 }
 
 //---------- TOKEN/FINGERPRINT ----------
+#[cfg(target_os = "linux")]
 pub fn tpm_device() -> Option<String> {
 	if let Ok(value) = std::env::var("RUMICHAT_TPM_DEVICE") {
 		if value == "none" {
@@ -124,13 +180,27 @@ pub fn tpm_device() -> Option<String> {
 	None
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn tpm_device() -> Option<String> {
+	//Windows/macOS向けのTPM封印は未対応。平文保存の警告を出して続行する
+	None
+}
+
 fn write_private(path: &PathBuf, data: &[u8]) -> bool {
-	use std::os::unix::fs::PermissionsExt;
-	if std::fs::write(path, data).is_err() {
-		return false;
+	let mut options = std::fs::OpenOptions::new();
+	options.write(true).create(true).truncate(true);
+	//既存ファイルが緩い権限でも、書き込む前に0600へ寄せる
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+		options.mode(0o600);
+		let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 	}
-	let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-	true
+	//WindowsのACL設定は未対応。設定ディレクトリ配下へ置くのみ
+	match options.open(path) {
+		Ok(mut file) => file.write_all(data).is_ok(),
+		Err(_) => false,
+	}
 }
 
 fn run_tool(args: &[&str]) -> bool {
@@ -299,6 +369,27 @@ impl Write for StreamKind {
 	}
 }
 
+fn bundled_ca_file() -> Option<PathBuf> {
+	let exe = std::env::current_exe().ok()?;
+	let dir = exe.parent()?;
+	[
+		dir.join("share")
+			.join("ssl")
+			.join("certs")
+			.join("ca-certificates.crt"),
+		dir.join("ca-certificates.crt"),
+		//macOSの.app形式で配置された場合
+		dir.join("..")
+			.join("Resources")
+			.join("share")
+			.join("ssl")
+			.join("certs")
+			.join("ca-certificates.crt"),
+	]
+	.into_iter()
+	.find(|path| path.is_file())
+}
+
 fn connect(host: &str, port: u16, tls: bool, timeout_sec: u64) -> Option<StreamKind> {
 	let tcp = TcpStream::connect((host, port)).ok()?;
 	let _ = tcp.set_read_timeout(Some(Duration::from_secs(timeout_sec)));
@@ -308,6 +399,11 @@ fn connect(host: &str, port: u16, tls: bool, timeout_sec: u64) -> Option<StreamK
 	}
 	let mut builder = SslConnector::builder(SslMethod::tls_client()).ok()?;
 	builder.set_verify(SslVerifyMode::PEER);
+	//同梱版ではOpenSSLの既定CA探索先(Homebrew/MSYS2のprefix)が
+	//実行環境に無いことがあるため、成果物同梱のCAも追加で読む
+	if let Some(ca_file) = bundled_ca_file() {
+		let _ = builder.set_ca_file(ca_file);
+	}
 	let connector = builder.build();
 	let stream = connector.connect(host, tcp).ok()?;
 	Some(StreamKind::Tls(Box::new(stream)))
@@ -327,14 +423,29 @@ pub fn http_request(
 		(false, base_url.strip_prefix("http://")?)
 	};
 	let authority = rest.split('/').next().unwrap_or("");
-	let (host, port) = match authority.rsplit_once(':') {
-		Some((host, port_text)) => (host, port_text.parse().unwrap_or(if tls { 443 } else { 80 })),
-		None => (authority, if tls { 443 } else { 80 }),
+	let default_port = if tls { 443 } else { 80 };
+	//IPv6リテラル([::1]:443等)でも壊れないよう分ける
+	let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+		match rest.split_once(']') {
+			Some((host, port_part)) => (
+				host,
+				port_part
+					.strip_prefix(':')
+					.and_then(|port_text| port_text.parse().ok())
+					.unwrap_or(default_port),
+			),
+			None => (authority, default_port),
+		}
+	} else {
+		match authority.rsplit_once(':') {
+			Some((host, port_text)) => (host, port_text.parse().unwrap_or(default_port)),
+			None => (authority, default_port),
+		}
 	};
 	let mut stream = connect(host, port, tls, 10)?;
 	let mut request = format!(
 		"{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/rsdf\r\nConnection: close\r\n",
-		method, path, host
+		method, path, authority
 	);
 	if let Some(body) = body {
 		request.push_str(&format!(
@@ -591,6 +702,28 @@ pub fn dict_of(entry_list: Vec<(&str, Value)>) -> Value {
 }
 
 //---------- RuAuth ----------
+fn open_browser(url: &str) {
+	if let Some(browser) = env_nonempty_os("RUMICHAT_BROWSER_CMD") {
+		let _ = std::process::Command::new(browser).arg(url).spawn();
+		return;
+	}
+	#[cfg(windows)]
+	{
+		let _ = std::process::Command::new("rundll32")
+			.args(["url.dll,FileProtocolHandler", url])
+			.spawn();
+	}
+	#[cfg(target_os = "macos")]
+	{
+		//macOSにはxdg-openが無い
+		let _ = std::process::Command::new("open").arg(url).spawn();
+	}
+	#[cfg(not(any(windows, target_os = "macos")))]
+	{
+		let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+	}
+}
+
 pub fn ruauth(config: &Config) -> Result<([u8; 32], String), String> {
 	let id_bytes = random_bytes(24);
 	let auth_id: String = base64_encode(&id_bytes)
@@ -604,8 +737,7 @@ pub fn ruauth(config: &Config) -> Result<([u8; 32], String), String> {
 		"{}/auth.html?id={}&permission={}&name={}",
 		config.account_url, auth_id, permission, name
 	);
-	let browser = std::env::var("RUMICHAT_BROWSER_CMD").unwrap_or_else(|_| "xdg-open".to_string());
-	let _ = std::process::Command::new(&browser).arg(&url).spawn();
+	open_browser(&url);
 	let mut approved = false;
 	for _ in 0..300 {
 		std::thread::sleep(Duration::from_secs(2));

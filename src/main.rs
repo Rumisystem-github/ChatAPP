@@ -2,6 +2,8 @@
 //C版chat-client.cの移植。機能はREADME参照
 //真偽値の否定は!ではなく==falseと書く作法のため、clippyのbool_comparisonだけ許可する
 #![allow(clippy::bool_comparison)]
+//Windowsでダブルクリック起動したときにコンソール窓を出さない
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod net;
 mod rsdf;
 
@@ -2627,19 +2629,37 @@ fn show_settings(app: &SharedApp) {
 //---------- 起動・UI構築 ----------
 fn load_app_icon() -> Option<gdk_pixbuf::Pixbuf> {
 	let mut path_list: Vec<std::path::PathBuf> = Vec::new();
-	if let Ok(path) = std::env::var("RUMICHAT_ICON_PATH") {
-		path_list.push(std::path::PathBuf::from(path));
+	if let Some(path) = std::env::var_os("RUMICHAT_ICON_PATH") {
+		if path.is_empty() == false {
+			path_list.push(std::path::PathBuf::from(path));
+		}
 	}
 	if let Ok(exe) = std::env::current_exe() {
 		if let Some(dir) = exe.parent() {
 			path_list.push(dir.join("icon.png"));
+			//macOSの.app形式(Contents/MacOS/rumichat + Contents/Resources/icon.png)
+			path_list.push(dir.join("..").join("Resources").join("icon.png"));
+			//Linuxへ/usr/bin + /usr/share/rumichat/icon.pngで入れた場合
+			path_list.push(
+				dir.join("..")
+					.join("share")
+					.join("rumichat")
+					.join("icon.png"),
+			);
 		}
 	}
 	path_list.push(std::path::PathBuf::from("icon.png"));
+	#[cfg(not(windows))]
 	if let Ok(home) = std::env::var("HOME") {
 		path_list.push(
 			std::path::PathBuf::from(home)
-				.join(".local/share/icons/hicolor/256x256/apps/rumichat.png"),
+				.join(".local")
+				.join("share")
+				.join("icons")
+				.join("hicolor")
+				.join("256x256")
+				.join("apps")
+				.join("rumichat.png"),
 		);
 	}
 	for path in path_list {
@@ -2672,24 +2692,137 @@ fn startup_dialog(message: &str, retry_label: Option<&str>) -> bool {
 }
 
 fn restart_self() -> ! {
-	use std::os::unix::process::CommandExt;
 	let exe = std::env::current_exe().expect("exe");
-	let args: Vec<String> = std::env::args().skip(1).collect();
-	let error = std::process::Command::new(exe).args(&args).exec();
-	eprintln!("再起動に失敗: {}", error);
-	std::process::exit(1);
+	let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+	#[cfg(unix)]
+	{
+		use std::os::unix::process::CommandExt;
+		let error = std::process::Command::new(exe).args(&args).exec();
+		eprintln!("再起動に失敗: {}", error);
+		std::process::exit(1);
+	}
+	#[cfg(not(unix))]
+	{
+		//Windowsにはexecが無いので、子プロセスを起動して自プロセスを終える
+		match std::process::Command::new(exe).args(&args).spawn() {
+			Ok(_) => std::process::exit(0),
+			Err(error) => {
+				eprintln!("再起動に失敗: {}", error);
+				std::process::exit(1);
+			}
+		}
+	}
+}
+
+//成果物に同梱したGTK実行時データ(スキーマ・pixbufローダー・IMモジュール・
+//アイコン)を、ビルド環境のprefix(MSYS2/Homebrew)が無い実行環境でも
+//使えるよう、gtk::initの前に環境変数で向き先を教える。
+//既に環境変数が設定されている場合はそちらを優先する
+fn setup_bundled_runtime(config: &Config) {
+	let exe = match std::env::current_exe() {
+		Ok(exe) => exe,
+		Err(_) => return,
+	};
+	let exe_dir = match exe.parent() {
+		Some(dir) => dir.to_path_buf(),
+		None => return,
+	};
+	//通常は実行ファイル横、macOSの.app形式ではContents/Resources配下
+	let root_list = [exe_dir.clone(), exe_dir.join("..").join("Resources")];
+	let root = match root_list
+		.iter()
+		.find(|root| root.join("share").join("glib-2.0").is_dir())
+	{
+		Some(root) => root.clone(),
+		None => return,
+	};
+	let set_if_unset = |name: &str, value: &std::path::Path| {
+		if std::env::var_os(name).is_none() && value.exists() {
+			std::env::set_var(name, value);
+		}
+	};
+	set_if_unset(
+		"GSETTINGS_SCHEMA_DIR",
+		&root.join("share").join("glib-2.0").join("schemas"),
+	);
+	set_if_unset("GTK_PATH", &root.join("lib").join("gtk-3.0"));
+	set_if_unset(
+		"GIO_EXTRA_MODULES",
+		&root.join("lib").join("gio").join("modules"),
+	);
+	//アイコン・テーマ探索用に同梱shareを先頭へ足す
+	let share = root.join("share");
+	if share.is_dir() {
+		let separator = if cfg!(windows) { ";" } else { ":" };
+		let value = match std::env::var("XDG_DATA_DIRS") {
+			Ok(current) if current.is_empty() == false => {
+				format!("{}{}{}", share.display(), separator, current)
+			}
+			_ => share.display().to_string(),
+		};
+		std::env::set_var("XDG_DATA_DIRS", value);
+	}
+	//loaders.cache / immodules.cacheはモジュールの絶対パスを持つため、
+	//同梱テンプレートの@EXE_DIR@を実際の配置先へ置き換えて使う
+	let cache_list = [
+		(
+			root.join("lib")
+				.join("gdk-pixbuf-2.0")
+				.join("2.10.0")
+				.join("loaders.cache"),
+			config.config_dir.join("gdk-pixbuf-loaders.cache"),
+			"GDK_PIXBUF_MODULE_FILE",
+		),
+		(
+			root.join("lib")
+				.join("gtk-3.0")
+				.join("3.0.0")
+				.join("immodules.cache"),
+			config.config_dir.join("gtk-immodules.cache"),
+			"GTK_IM_MODULE_FILE",
+		),
+	];
+	for (template, generated, env_name) in cache_list {
+		if std::env::var_os(env_name).is_some() || template.is_file() == false {
+			continue;
+		}
+		if let Ok(text) = std::fs::read_to_string(&template) {
+			//キャッシュ内のパスはWindowsでもスラッシュ区切りで通る
+			let root_text = root.display().to_string().replace('\\', "/");
+			let text = text.replace("@EXE_DIR@", &root_text);
+			if std::fs::write(&generated, text).is_ok() {
+				std::env::set_var(env_name, &generated);
+			}
+		}
+	}
 }
 
 fn main() {
-	gtk::init().expect("GTK初期化に失敗");
 	let config = Config::load();
+	let config_dir_error = std::fs::create_dir_all(&config.config_dir).err();
 	{
-		use std::os::unix::fs::PermissionsExt;
-		let _ = std::fs::create_dir_all(&config.config_dir);
-		let _ = std::fs::set_permissions(
-			&config.config_dir,
-			std::fs::Permissions::from_mode(0o700),
+		//WindowsのACL設定は未対応
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let _ = std::fs::set_permissions(
+				&config.config_dir,
+				std::fs::Permissions::from_mode(0o700),
+			);
+		}
+	}
+	setup_bundled_runtime(&config);
+	gtk::init().expect("GTK初期化に失敗");
+	if let Some(error) = config_dir_error {
+		startup_dialog(
+			&format!(
+				"エラーが発生しました。\n▼詳細\n設定ディレクトリを作成できませんでした: {} ({})",
+				config.config_dir.display(),
+				error
+			),
+			None,
 		);
+		return;
 	}
 	//TPM無し警告(初回のみ)
 	if net::tpm_device().is_none() {

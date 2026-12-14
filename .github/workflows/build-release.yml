@@ -121,7 +121,8 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            os: ubuntu-latest
+            # 成果物のglibc要求を上げすぎないよう22.04でビルドする
+            os: ubuntu-22.04
           - name: macos-arm64
             os: macos-latest
           - name: windows-x86_64
@@ -147,7 +148,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libgtk-3-dev libssl-dev
+            pkg-config libgtk-3-dev libssl-dev ca-certificates
 
       - name: 依存を入れる (macOS)
         if: runner.os == 'macOS'
@@ -156,7 +157,8 @@ jobs:
           # pkg-configとopensslクレートの向き先を明示する
         run: |
           set -euo pipefail
-          brew install gtk+3 openssl@3 pkg-config dylibbundler
+          brew install gtk+3 openssl@3 pkg-config dylibbundler ca-certificates \
+            adwaita-icon-theme hicolor-icon-theme librsvg
           openssl_prefix="$(brew --prefix openssl@3)"
           gtk_prefix="$(brew --prefix gtk+3)"
           {
@@ -166,17 +168,22 @@ jobs:
             echo "OPENSSL_INCLUDE_DIR=${openssl_prefix}/include"
           } >> "$GITHUB_ENV"
 
-      - name: 依存を入れる (Windows / MSYS2 MINGW64)
+      - name: 依存を入れる (Windows / MSYS2 UCRT64)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          # MINGW64は非推奨のためUCRT64を使う
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gtk3
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ca-certificates
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-librsvg
             zip
 
       - name: Rustを入れる (Linux / macOS)
@@ -190,20 +197,44 @@ jobs:
           targets: x86_64-pc-windows-gnu
 
       # ---- ビルド ----
+      - name: テスト (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cargo test --locked
+
       - name: ビルド (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          # macOS成果物が最新OS専用にならないよう下限を指定する
+          # (Homebrewのdylib自体の下限がこれより高い場合はそちらが効く)
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: cargo build --release --locked
+
+      - name: テスト (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          PKG_CONFIG_PATH: /ucrt64/lib/pkgconfig:/ucrt64/share/pkgconfig
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          OPENSSL_DIR: /ucrt64
+          OPENSSL_LIB_DIR: /ucrt64/lib
+          OPENSSL_INCLUDE_DIR: /ucrt64/include
+        run: |
+          set -euo pipefail
+          cargo_bin="$(cygpath -u "${USERPROFILE:-C:\\Users\\runneradmin}")/.cargo/bin"
+          export PATH="${cargo_bin}:${PATH}"
+          cargo test --locked --target x86_64-pc-windows-gnu
 
       - name: ビルド (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         env:
-          PKG_CONFIG_PATH: /mingw64/lib/pkgconfig:/mingw64/share/pkgconfig
+          PKG_CONFIG_PATH: /ucrt64/lib/pkgconfig:/ucrt64/share/pkgconfig
           PKG_CONFIG_ALLOW_CROSS: "1"
-          OPENSSL_DIR: /mingw64
-          OPENSSL_LIB_DIR: /mingw64/lib
-          OPENSSL_INCLUDE_DIR: /mingw64/include
+          OPENSSL_DIR: /ucrt64
+          OPENSSL_LIB_DIR: /ucrt64/lib
+          OPENSSL_INCLUDE_DIR: /ucrt64/include
         run: |
           set -euo pipefail
           # rustupで入れたcargoをMSYS2シェルから見えるようにする
@@ -223,6 +254,10 @@ jobs:
           mkdir -p "dist/${dist}"
           cp target/release/rumichat "dist/${dist}/"
           cp icon.png rumichat.desktop README.md LICENSE "dist/${dist}/"
+          # OpenSSLの既定CA探索先が無い環境向けにCA証明書を同梱する
+          mkdir -p "dist/${dist}/share/ssl/certs"
+          cp /etc/ssl/certs/ca-certificates.crt \
+            "dist/${dist}/share/ssl/certs/ca-certificates.crt"
           # GTK3 / OpenSSLは実行環境のシステムライブラリを使う
           tar -czf "dist/${dist}.tar.gz" -C dist "${dist}"
           rm -rf "dist/${dist}"
@@ -235,14 +270,54 @@ jobs:
         run: |
           set -euo pipefail
           dist="rumichat-${TAG}-macos-arm64"
-          mkdir -p "dist/${dist}/lib"
+          prefix="$(brew --prefix)"
+          mkdir -p "dist/${dist}/lib" "dist/${dist}/share"
           cp target/release/rumichat "dist/${dist}/"
           cp icon.png README.md LICENSE "dist/${dist}/"
-          # Homebrewのdylibを同梱し、@executable_path/lib を参照させる
-          dylibbundler -od -b \
-            -x "dist/${dist}/rumichat" \
-            -d "dist/${dist}/lib" \
-            -p '@executable_path/lib/'
+
+          # GTK実行時データ。dylibだけ同梱しても、Homebrewの無い環境では
+          # スキーマ・画像ローダー・IMモジュール・アイコンが見つからない
+          mkdir -p "dist/${dist}/share/glib-2.0/schemas"
+          cp "$(brew --prefix glib)/share/glib-2.0/schemas/gschemas.compiled" \
+            "dist/${dist}/share/glib-2.0/schemas/"
+          cp -RL "$(brew --prefix gdk-pixbuf)/lib/gdk-pixbuf-2.0" "dist/${dist}/lib/"
+          cp -RL "$(brew --prefix gtk+3)/lib/gtk-3.0" "dist/${dist}/lib/"
+          cp -RL "$(brew --prefix glib)/lib/gio" "dist/${dist}/lib/"
+          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
+          find "dist/${dist}/lib" -name '*.cache' \
+            -exec sed -i '' "s|${prefix}/lib|@EXE_DIR@/lib|g" {} +
+          mkdir -p "dist/${dist}/share/icons"
+          cp -RL "$(brew --prefix adwaita-icon-theme)/share/icons/Adwaita" \
+            "dist/${dist}/share/icons/"
+          cp -RL "$(brew --prefix hicolor-icon-theme)/share/icons/hicolor" \
+            "dist/${dist}/share/icons/"
+          if [ -d "$(brew --prefix gtk+3)/share/themes" ]; then
+            cp -RL "$(brew --prefix gtk+3)/share/themes" "dist/${dist}/share/"
+          fi
+          mkdir -p "dist/${dist}/share/locale/ja/LC_MESSAGES"
+          for formula in glib gtk+3 gdk-pixbuf; do
+            locale_dir="$(brew --prefix "$formula")/share/locale/ja/LC_MESSAGES"
+            if [ -d "$locale_dir" ]; then
+              cp "$locale_dir"/*.mo "dist/${dist}/share/locale/ja/LC_MESSAGES/" || true
+            fi
+          done
+          mkdir -p "dist/${dist}/share/ssl/certs"
+          cp -L "${prefix}/etc/ca-certificates/cert.pem" \
+            "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+
+          # Homebrewのdylibを同梱し、@executable_path/lib を参照させる。
+          # dlopenされるモジュール(.so)の依存も漏らさないよう全部渡す
+          bundle_args=(-od -b -d "dist/${dist}/lib" -p '@executable_path/lib/')
+          bundle_args+=(-x "dist/${dist}/rumichat")
+          while IFS= read -r module; do
+            bundle_args+=(-x "$module")
+          done < <(find "dist/${dist}/lib" -type f -name '*.so' | sort)
+          dylibbundler "${bundle_args[@]}"
+          # install_name書き換えで署名が壊れるため、ad-hocで再署名する
+          # (Apple Siliconでは署名の無い/壊れた実行ファイルが起動しない)
+          find "dist/${dist}" -type f \
+            \( -name '*.dylib' -o -name '*.so' -o -name 'rumichat' \) \
+            -exec codesign --force --sign - {} +
           tar -czf "dist/${dist}.tar.gz" -C dist "${dist}"
           rm -rf "dist/${dist}"
 
@@ -254,47 +329,60 @@ jobs:
         run: |
           set -euo pipefail
           dist="rumichat-${TAG}-windows-x86_64"
-          mkdir -p "dist/${dist}"
+          prefix="/ucrt64"
+          mkdir -p "dist/${dist}/lib" "dist/${dist}/share"
           cp target/x86_64-pc-windows-gnu/release/rumichat.exe "dist/${dist}/"
           cp icon.png README.md LICENSE "dist/${dist}/"
 
-          # 依存DLLを再帰的に集める(/mingw64/bin 配下のものだけ)
-          # 新しく増えなくなるまで繰り返す
+          # GTK実行時データ(スキーマ・pixbufローダー・IMモジュール・
+          # GIOモジュール・アイコン・テーマ・ロケール・CA証明書)
+          mkdir -p "dist/${dist}/share/glib-2.0/schemas"
+          cp "${prefix}/share/glib-2.0/schemas/gschemas.compiled" \
+            "dist/${dist}/share/glib-2.0/schemas/"
+          cp -rL "${prefix}/lib/gdk-pixbuf-2.0" "dist/${dist}/lib/"
+          cp -rL "${prefix}/lib/gtk-3.0" "dist/${dist}/lib/"
+          cp -rL "${prefix}/lib/gio" "dist/${dist}/lib/"
+          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
+          find "dist/${dist}/lib" -name '*.cache' \
+            -exec sed -i "s|${prefix}/lib|@EXE_DIR@/lib|g" {} +
+          mkdir -p "dist/${dist}/share/icons"
+          cp -rL "${prefix}/share/icons/Adwaita" "dist/${dist}/share/icons/"
+          cp -rL "${prefix}/share/icons/hicolor" "dist/${dist}/share/icons/"
+          if [ -d "${prefix}/share/themes" ]; then
+            cp -rL "${prefix}/share/themes" "dist/${dist}/share/"
+          fi
+          mkdir -p "dist/${dist}/share/locale/ja/LC_MESSAGES"
+          if [ -d "${prefix}/share/locale/ja/LC_MESSAGES" ]; then
+            cp "${prefix}/share/locale/ja/LC_MESSAGES"/*.mo \
+              "dist/${dist}/share/locale/ja/LC_MESSAGES/" || true
+          fi
+          mkdir -p "dist/${dist}/etc/gtk-3.0"
+          if [ -f "${prefix}/etc/gtk-3.0/settings.ini" ]; then
+            cp "${prefix}/etc/gtk-3.0/settings.ini" "dist/${dist}/etc/gtk-3.0/"
+          fi
+          mkdir -p "dist/${dist}/share/ssl/certs"
+          cp "${prefix}/etc/ssl/certs/ca-bundle.crt" \
+            "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+
+          # 依存DLLを再帰的に集める(/ucrt64/bin配下のものだけ)。
+          # exe直下だけでなく、dlopenされるモジュールDLL(lib配下)の
+          # 依存(libpng/libjpeg等)も漏らさないよう全体を走査する
           while :; do
             before="$(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
-            for file in "dist/${dist}/rumichat.exe" "dist/${dist}"/*.dll; do
-              [ -e "$file" ] || continue
-              ldd "$file" 2>/dev/null \
-                | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\/mingw64\/bin\/.*\.dll$/) print $i }' \
-                | while read -r dll; do
-                    cp -n "$dll" "dist/${dist}/" || true
-                  done
-            done
+            find "dist/${dist}" -type f \( -name '*.exe' -o -name '*.dll' \) -print0 \
+              | while IFS= read -r -d '' file; do
+                  ldd "$file" 2>/dev/null \
+                    | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\/ucrt64\/bin\/.*\.dll$/) print $i }' \
+                    | while read -r dll; do
+                        cp -n "$dll" "dist/${dist}/" || true
+                      done
+                done
             after="$(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
             if [ "$before" = "$after" ]; then
               break
             fi
           done
           echo "同梱DLL数: $(find "dist/${dist}" -maxdepth 1 -name '*.dll' | wc -l)"
-
-          # GTK実行時データ(スキーマ・pixbufローダー・アイコン・テーマ設定)
-          mkdir -p "dist/${dist}/share/glib-2.0/schemas"
-          cp /mingw64/share/glib-2.0/schemas/gschemas.compiled \
-            "dist/${dist}/share/glib-2.0/schemas/"
-          mkdir -p "dist/${dist}/lib"
-          cp -r /mingw64/lib/gdk-pixbuf-2.0 "dist/${dist}/lib/"
-          # loaders.cache内の絶対パスを相対に直す
-          find "dist/${dist}/lib/gdk-pixbuf-2.0" -name 'loaders.cache' \
-            -exec sed -i 's|/mingw64/lib/gdk-pixbuf-2.0|lib/gdk-pixbuf-2.0|g' {} +
-          if [ -d /mingw64/share/icons/Adwaita ]; then
-            mkdir -p "dist/${dist}/share/icons"
-            cp -r /mingw64/share/icons/Adwaita "dist/${dist}/share/icons/"
-            cp -r /mingw64/share/icons/hicolor "dist/${dist}/share/icons/" || true
-          fi
-          mkdir -p "dist/${dist}/etc/gtk-3.0"
-          if [ -f /mingw64/etc/gtk-3.0/settings.ini ]; then
-            cp /mingw64/etc/gtk-3.0/settings.ini "dist/${dist}/etc/gtk-3.0/"
-          fi
 
           (cd dist && zip -qr "${dist}.zip" "${dist}")
           rm -rf "dist/${dist}"

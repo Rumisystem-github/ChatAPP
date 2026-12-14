@@ -7,7 +7,7 @@ C版 `chat-client.c` のRust移植。クロスコンパイルを楽にするた�
 GTK3開発パッケージとOpenSSL開発パッケージが必要。
 
 ```
-./build.sh
+cargo build --release
 ./target/release/rumichat
 ```
 
@@ -20,15 +20,17 @@ rustc 1.85以降でビルドできる想定 (`rust-version = "1.85"`)。
   クロスコンパイルできるが、GTK3とOpenSSLはネイティブライブラリなので
   ターゲット用のGTK3/OpenSSL開発ファイルとpkg-configの向き先
   (`PKG_CONFIG_PATH` / `PKG_CONFIG_SYSROOT_DIR` / `PKG_CONFIG_ALLOW_CROSS=1`) が要る
-- Windows向けはMSYS2のmingw64環境でネイティブビルドするのが一番楽
+- Windows向けはMSYS2のUCRT64環境でネイティブビルドするのが一番楽
   (gtk3とopensslのパッケージを入れて `cargo build --release`)
 - macOS向けはHomebrewのgtk+3とopenssl@3を入れてネイティブビルド
 
 ## 機能 (C版から移植済み)
 
-- 起動フロー: 設定ディレクトリ `~/.config/rumichat` (0700)、TPM無し警告 (初回のみ)、
+- 起動フロー: 設定ディレクトリはLinux `~/.config/rumichat` (0700、XDG_CONFIG_HOME対応)、
+  macOS `~/Library/Application Support/rumichat`、Windows `%APPDATA%\rumichat`、TPM無し警告 (初回のみ)、
   RuAuth (ブラウザ承認→Ed25519鍵生成→login→TOKEN/FINGERPRINT保存→自己再起動)、
-  TPM封印 (`TPM1` 形式、tpm2-tools使用、C版と互換)、
+  TPM封印 (Linuxのみ、`TPM1` 形式、tpm2-tools使用、C版と互換。
+  Windows/macOSは平文保存+初回警告)、
   `GET /api/session/self` 認証確認、ストリーミング接続後にメイン画面
 - SessionLogin署名 (署名対象はクエリ込みpath)、RSDF読み書き (`src/rsdf.rs`、C版とバイト互換)
 - DM一覧・グループ一覧・部屋一覧、履歴 (最新50件を初期表示、BEFORE_IDページングで上端スクロール時に過去分を50件ずつ)、
