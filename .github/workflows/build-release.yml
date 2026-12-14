@@ -318,19 +318,45 @@ jobs:
           # GTK実行時データ。dylibだけ同梱しても、Homebrewの無い環境では
           # スキーマ・画像ローダー・IMモジュール・アイコンが見つからない
           mkdir -p "dist/${dist}/share/glib-2.0/schemas"
-          # Homebrewのglibにはgschemas.compiledが無い場合があるため、
-          # スキーマXMLを集めてその場でコンパイルする
+          # Homebrewの配置は版で変わるため、存在するものだけ集める。
+          # スキーマXMLがあればその場でコンパイルし、無ければ
+          # gschemas.compiledを探して使う。どちらも無ければ警告のみ
+          # (GTK既定スキーマ無しでも起動はするが、設定が効かない)
+          schema_found=0
           for formula in glib gtk+3; do
-            schema_dir="$(brew --prefix "$formula")/share/glib-2.0/schemas"
-            if [ -d "$schema_dir" ]; then
-              cp "$schema_dir"/*.xml "dist/${dist}/share/glib-2.0/schemas/" || true
+            formula_prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+            [ -n "$formula_prefix" ] || continue
+            while IFS= read -r xml; do
+              cp "$xml" "dist/${dist}/share/glib-2.0/schemas/"
+              schema_found=1
+            done < <(find "$formula_prefix/share" -path '*/glib-2.0/schemas/*.xml' 2>/dev/null)
+          done
+          if [ "$schema_found" = 1 ]; then
+            compile_schemas="$(find "$(brew --prefix glib)/bin" -name 'glib-compile-schemas' 2>/dev/null | head -1)"
+            if [ -n "$compile_schemas" ]; then
+              "$compile_schemas" "dist/${dist}/share/glib-2.0/schemas" || \
+                echo "::warning::glib-compile-schemasに失敗"
+            fi
+          else
+            compiled="$(find "$(brew --prefix)/share" -name 'gschemas.compiled' 2>/dev/null | head -1)"
+            if [ -n "$compiled" ]; then
+              cp "$compiled" "dist/${dist}/share/glib-2.0/schemas/"
+            else
+              echo "::warning::glibスキーマが見つからない。成果物にスキーマ無し"
+            fi
+          fi
+          # dlopenモジュール類も存在するものだけ同梱する
+          # (gioモジュールはglib-networking等が無いと存在しない)
+          for module_dir in \
+            "$(brew --prefix gdk-pixbuf 2>/dev/null)/lib/gdk-pixbuf-2.0" \
+            "$(brew --prefix gtk+3 2>/dev/null)/lib/gtk-3.0" \
+            "$(brew --prefix glib 2>/dev/null)/lib/gio"; do
+            if [ -d "$module_dir" ]; then
+              cp -RL "$module_dir" "dist/${dist}/lib/"
+            else
+              echo "::warning::モジュールが見つからない: $module_dir"
             fi
           done
-          "$(brew --prefix glib)/bin/glib-compile-schemas" \
-            "dist/${dist}/share/glib-2.0/schemas"
-          cp -RL "$(brew --prefix gdk-pixbuf)/lib/gdk-pixbuf-2.0" "dist/${dist}/lib/"
-          cp -RL "$(brew --prefix gtk+3)/lib/gtk-3.0" "dist/${dist}/lib/"
-          cp -RL "$(brew --prefix glib)/lib/gio" "dist/${dist}/lib/"
           # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
           find "dist/${dist}/lib" -name '*.cache' \
             -exec sed -i '' "s|${prefix}/lib|@EXE_DIR@/lib|g" {} +
