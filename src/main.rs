@@ -2090,8 +2090,23 @@ fn show_create_menu(app: &SharedApp, button: &gtk::Button) {
 
 fn show_left_header_menu(app: &SharedApp, button: &gtk::Button) {
 	let menu = gtk::Menu::new();
+	let copy_id_item = gtk::MenuItem::with_label("グループIDをコピー");
 	let room_item = gtk::MenuItem::with_label("部屋を作成");
 	let request_item = gtk::MenuItem::with_label("承認待ち一覧 (オーナー)");
+	copy_id_item.set_sensitive(app.borrow().current_is_home == false);
+	let app_copy_id = app.clone();
+	copy_id_item.connect_activate(move |item| {
+		let (is_home, group_id) = {
+			let borrowed = app_copy_id.borrow();
+			(borrowed.current_is_home, borrowed.current_group_id)
+		};
+		if is_home {
+			return;
+		}
+		if let Some(clipboard) = gtk::Clipboard::default(&item.display()) {
+			clipboard.set_text(&group_id.to_string());
+		}
+	});
 	let app_room = app.clone();
 	room_item.connect_activate(move |_| {
 		let (is_home, group_id) = {
@@ -2144,6 +2159,7 @@ fn show_left_header_menu(app: &SharedApp, button: &gtk::Button) {
 			)
 		});
 	});
+	menu.append(&copy_id_item);
 	menu.append(&room_item);
 	menu.append(&request_item);
 	menu.show_all();
