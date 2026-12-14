@@ -29,14 +29,23 @@ jobs:
       prerelease: ${{ steps.plan.outputs.prerelease }}
       make_latest: ${{ steps.plan.outputs.make_latest }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          fetch-tags: true
+      # このリポジトリはSHA-256形式で、actions/checkout(git)が
+      # "mismatched algorithms: client sha1; server sha256" で失敗するため、
+      # GitHub APIのtarballでソースを取得する
+      - name: ソースを取得 (API tarball)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > "${RUNNER_TEMP}/source.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/source.tar.gz" --strip-components=1
 
       - name: バージョンとタグを決める
         id: plan
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
@@ -46,7 +55,7 @@ jobs:
           fi
 
           branch="${GITHUB_REF_NAME}"
-          short_sha="$(git rev-parse --short=7 HEAD)"
+          short_sha="${GITHUB_SHA:0:7}"
           should_build=true
           if [ "$branch" = "develop" ]; then
             tag="v${version}-${short_sha}"
@@ -61,8 +70,23 @@ jobs:
             exit 1
           fi
 
-          # 既存タグの確認
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+          # 既存タグの確認(API経由。gitはSHA-256リポジトリを扱えない)
+          tagged_sha=""
+          if ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>"${RUNNER_TEMP}/tag-err.txt")"; then
+            object_type="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+            tagged_sha="$(printf '%s' "$ref_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+            if [ "$object_type" = "tag" ]; then
+              # 注釈付きタグはコミットまで辿る
+              tagged_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tagged_sha}" --jq '.object.sha')"
+            fi
+          elif grep -q 'HTTP 404' "${RUNNER_TEMP}/tag-err.txt"; then
+            tagged_sha=""
+          else
+            cat "${RUNNER_TEMP}/tag-err.txt" >&2
+            exit 1
+          fi
+
+          if [ -n "$tagged_sha" ]; then
             if [ "$branch" = "master" ]; then
               # 同バージョン登録済みなので何もしない
               echo "タグ ${tag} が既にあるため、ビルドもリリースも行いません"
@@ -70,7 +94,6 @@ jobs:
             else
               # developの再実行(同一コミット)なら既存リリースを更新する。
               # 別コミットを指していたら短縮IDの衝突なので止める
-              tagged_sha="$(git rev-list -n 1 "$tag")"
               if [ "$tagged_sha" != "$GITHUB_SHA" ]; then
                 echo "::error::タグ ${tag} が別コミット ${tagged_sha} を指しています"
                 exit 1
@@ -104,7 +127,17 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # このリポジトリはSHA-256形式で、actions/checkout(git)が
+      # "mismatched algorithms: client sha1; server sha256" で失敗するため、
+      # GitHub APIのtarballでソースを取得する
+      - name: ソースを取得 (API tarball)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > "${RUNNER_TEMP}/source.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/source.tar.gz" --strip-components=1
 
       # ---- OSごとの依存(GTK3 / OpenSSL) ----
       - name: 依存を入れる (Linux)
@@ -288,14 +321,32 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # gh release createはタグが無ければAPIでタグを作成する(--targetで
+      # 対象コミット指定)ため、gitチェックアウトは不要
       - name: リリースを発行
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: ${{ needs.prepare.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          prerelease: ${{ needs.prepare.outputs.prerelease }}
-          make_latest: ${{ needs.prepare.outputs.make_latest }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: dist/*
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
+        run: |
+          set -euo pipefail
+          ls dist/*
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # developの再実行等。成果物を差し替える
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false
+            elif [ "$MAKE_LATEST" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+            fi
+          else
+            args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease --latest=false)
+            elif [ "$MAKE_LATEST" = "true" ]; then
+              args+=(--latest)
+            fi
+            gh release create "$TAG" dist/* "${args[@]}"
+          fi
