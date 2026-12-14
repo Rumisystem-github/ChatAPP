@@ -11,7 +11,7 @@ glib = "=0.18.5"
 pango = "=0.18.3"
 gdk-pixbuf = "=0.18.5"
 cairo-rs = "=0.18.5"
-openssl = "=0.10.73"
+openssl = "=0.10.82"
 
 [profile.release]
 opt-level = 2
