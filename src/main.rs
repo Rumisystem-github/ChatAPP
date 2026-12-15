@@ -988,7 +988,7 @@ impl App {
 			message_head_text(&who, &row.create_at, now_epoch())
 		};
 		if row.head.selection_bounds().is_none() {
-			row.head.set_text(&head);
+			set_selectable_label_text(&row.head, &head);
 		}
 	}
 }
@@ -997,6 +997,30 @@ impl App {
 //文字選択を解除する
 fn clear_label_selection(label: &gtk::Label) {
 	label.select_region(0, 0);
+}
+
+//選択可能ラベルのテキスト更新。古い選択位置が残ったまま短いテキストへ
+//差し替えると、macOSのGTK4/Pangoで
+//pango_layout_get_cursor_posのassertionが出ることがあるため、先に解除する
+fn set_selectable_label_text(label: &gtk::Label, text: &str) {
+	if label.selection_bounds().is_some() {
+		clear_label_selection(label);
+	}
+	label.set_text(text);
+}
+
+fn set_selectable_label_markup(label: &gtk::Label, markup: &str) {
+	if label.selection_bounds().is_some() {
+		clear_label_selection(label);
+	}
+	label.set_markup(markup);
+}
+
+//Entryのプログラム的テキスト置換。IMのプリエディット状態が残ったまま
+//置き換えるとmacOSでPangoのassertionを誘発しうるため、先にリセットする
+fn set_entry_text(entry: &gtk::Entry, text: &str) {
+	entry.reset_im_context();
+	entry.set_text(text);
 }
 
 //選択可能にして、フォーカスが外れたら選択を解除する。
@@ -1062,7 +1086,7 @@ fn make_message_row(
 	//空白の無い長文・長いURLでも途中で折り返す
 	body.set_wrap_mode(pango::WrapMode::WordChar);
 	make_label_selectable(&body, app);
-	body.set_markup(&build_message_markup(text));
+	set_selectable_label_markup(&body, &build_message_markup(text));
 	body.set_halign(gtk::Align::Start);
 	let window_weak = app.borrow().window.downgrade();
 	body.connect_activate_link(move |_, uri| {
@@ -1219,7 +1243,7 @@ fn recompute_date_separators(app: &App) {
 		} else {
 			let text = format!("----------{}----------", row.date_text);
 			if row.separator.text().as_str() != text {
-				row.separator.set_text(&text);
+				set_selectable_label_text(&row.separator, &text);
 			}
 			row.separator.set_visible(true);
 		}
@@ -1552,7 +1576,7 @@ fn on_send(app: &SharedApp) {
 	if text_is_blank(&text) {
 		return;
 	}
-	app.borrow().entry.set_text("");
+	set_entry_text(&app.borrow().entry, "");
 	let token = add_dummy_message(app, room_id, &text);
 	spawn_job(app, move |config, auth| {
 		Job::Send(
@@ -1585,7 +1609,7 @@ fn start_edit_patch(
 		{
 			row.edit_pending = true;
 			row.text = edited_text.clone();
-			row.body.set_markup(&build_message_markup(&edited_text));
+			set_selectable_label_markup(&row.body, &build_message_markup(&edited_text));
 			row.row.set_opacity(0.45);
 		}
 		let row_index = borrowed
@@ -1594,7 +1618,7 @@ fn start_edit_patch(
 			.position(|r| r.dummy_token == 0 && r.message_id == message_id);
 		if let Some(index) = row_index {
 			let head = format!("{}  #{}  編集送信中…", borrowed.display_name(borrowed.self_user_id), message_id);
-			borrowed.rows[index].head.set_text(&head);
+			set_selectable_label_text(&borrowed.rows[index].head, &head);
 		}
 	}
 	spawn_job(app, move |config, auth| {
@@ -1663,7 +1687,7 @@ fn enter_editing(app: &mut App, row_index: usize) {
 	app.editing_dummy_token = row.dummy_token;
 	app.editing_message_id = row.message_id;
 	app.editing_original_text = row.text.clone();
-	app.entry.set_text(&row.text);
+	set_entry_text(&app.entry, &row.text);
 	app.entry.set_position(-1);
 	app.send_button.set_label("決定");
 	clear_editing_highlight(app);
@@ -1763,7 +1787,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::Key) -> glib::Propagation {
 						//最新より下でキャンセル
 						let draft = borrowed.editing_saved_draft.clone();
 						cancel_editing(&mut borrowed);
-						borrowed.entry.set_text(&draft);
+						set_entry_text(&borrowed.entry, &draft);
 					}
 				}
 			}
@@ -1774,7 +1798,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::Key) -> glib::Propagation {
 			if borrowed.editing_active {
 				let draft = borrowed.editing_saved_draft.clone();
 				cancel_editing(&mut borrowed);
-				borrowed.entry.set_text(&draft);
+				set_entry_text(&borrowed.entry, &draft);
 				return glib::Propagation::Stop;
 			}
 			glib::Propagation::Proceed
@@ -1816,13 +1840,13 @@ fn commit_editing(app: &SharedApp) {
 		let mut borrowed = app.borrow_mut();
 		let draft = borrowed.editing_saved_draft.clone();
 		cancel_editing(&mut borrowed);
-		borrowed.entry.set_text(&draft);
+		set_entry_text(&borrowed.entry, &draft);
 		return;
 	}
 	{
 		let mut borrowed = app.borrow_mut();
 		cancel_editing(&mut borrowed);
-		borrowed.entry.set_text("");
+		set_entry_text(&borrowed.entry, "");
 	}
 	if dummy_token != 0 {
 		//ダミー編集:本物が来ていたらその場でPATCH、来ていなければ保留
@@ -1851,9 +1875,9 @@ fn commit_editing(app: &SharedApp) {
 					.find(|r| r.dummy_token == dummy_token)
 				{
 					row.text = edited_text.clone();
-					row.body.set_markup(&build_message_markup(&edited_text));
+					set_selectable_label_markup(&row.body, &build_message_markup(&edited_text));
 					let head = "送信中・編集保留…".to_string();
-					row.head.set_text(&head);
+					set_selectable_label_text(&row.head, &head);
 				}
 			}
 			arrived_id
@@ -1956,7 +1980,7 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 					for row in borrowed.rows.iter_mut() {
 						if row.dummy_token == 0 && row.message_id == message_id {
 							row.text = new_text.clone();
-							row.body.set_markup(&build_message_markup(&new_text));
+							set_selectable_label_markup(&row.body, &build_message_markup(&new_text));
 							row.edit_pending = false;
 							row.row.set_opacity(1.0);
 							found = true;
@@ -2666,7 +2690,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 				if let Some(text) = text {
 					let borrowed = app.borrow();
 					if borrowed.entry.text().is_empty() {
-						borrowed.entry.set_text(&text);
+						set_entry_text(&borrowed.entry, &text);
 					}
 				}
 				show_error(&app.borrow(), &detail);
@@ -2680,7 +2704,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 					for row in borrowed.rows.iter_mut() {
 						if row.dummy_token == 0 && row.message_id == message_id {
 							row.text = original_text.clone();
-							row.body.set_markup(&build_message_markup(&original_text));
+							set_selectable_label_markup(&row.body, &build_message_markup(&original_text));
 							row.edit_pending = false;
 							row.row.set_opacity(1.0);
 						}
@@ -3510,7 +3534,7 @@ fn build_ui_and_run(
 					if row.head.text().as_str() != head
 						&& row.head.selection_bounds().is_none()
 					{
-						row.head.set_text(&head);
+						set_selectable_label_text(&row.head, &head);
 					}
 				}
 			}
