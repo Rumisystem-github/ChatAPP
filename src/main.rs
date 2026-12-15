@@ -24,6 +24,208 @@ type ApiResult = Result<Value, String>;
 //履歴の1回分の取得件数(初期・過去読み込み共通)
 const HISTORY_LIMIT: usize = 50;
 
+//---------- 設定 ----------
+//送信キー(CtrlはmacOSでは⌘キーとして扱い、表記も⌘にする)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendKey {
+	Enter,
+	CtrlEnter,
+}
+
+//改行キー
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewlineKey {
+	ShiftEnter,
+	Enter,
+	CtrlEnter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settings {
+	send_key: SendKey,
+	newline_key: NewlineKey,
+}
+
+impl Default for Settings {
+	fn default() -> Settings {
+		Settings {
+			send_key: SendKey::Enter,
+			newline_key: NewlineKey::ShiftEnter,
+		}
+	}
+}
+
+impl Settings {
+	//設定ディレクトリのSETTINGS(key=value形式)から読む。
+	//無い・読めない・未知の値は既定値に倒す
+	fn load(config_dir: &std::path::Path) -> Settings {
+		match std::fs::read_to_string(config_dir.join("SETTINGS")) {
+			Ok(text) => Settings::parse(&text),
+			Err(_) => Settings::default(),
+		}
+	}
+
+	fn parse(text: &str) -> Settings {
+		let mut settings = Settings::default();
+		for line in text.lines() {
+			let (key, value) = match line.split_once('=') {
+				Some(pair) => pair,
+				None => continue,
+			};
+			match (key.trim(), value.trim()) {
+				("send_key", "enter") => settings.send_key = SendKey::Enter,
+				("send_key", "ctrl_enter") => settings.send_key = SendKey::CtrlEnter,
+				("newline_key", "shift_enter") => {
+					settings.newline_key = NewlineKey::ShiftEnter
+				}
+				("newline_key", "enter") => settings.newline_key = NewlineKey::Enter,
+				("newline_key", "ctrl_enter") => {
+					settings.newline_key = NewlineKey::CtrlEnter
+				}
+				_ => {}
+			}
+		}
+		//競合したまま保存されていた場合は送信を優先し、改行を既定へ戻す
+		if settings.has_conflict() {
+			settings.newline_key = NewlineKey::ShiftEnter;
+		}
+		settings
+	}
+
+	fn serialize(&self) -> String {
+		let send_key = match self.send_key {
+			SendKey::Enter => "enter",
+			SendKey::CtrlEnter => "ctrl_enter",
+		};
+		let newline_key = match self.newline_key {
+			NewlineKey::ShiftEnter => "shift_enter",
+			NewlineKey::Enter => "enter",
+			NewlineKey::CtrlEnter => "ctrl_enter",
+		};
+		format!("send_key={}\nnewline_key={}\n", send_key, newline_key)
+	}
+
+	//一時ファイルへ書いてからrenameし、途中で落ちても壊れた設定を残さない
+	fn save(&self, config_dir: &std::path::Path) -> std::io::Result<()> {
+		let tmp_path = config_dir.join("SETTINGS.tmp");
+		std::fs::write(&tmp_path, self.serialize())?;
+		std::fs::rename(&tmp_path, config_dir.join("SETTINGS"))
+	}
+
+	fn has_conflict(&self) -> bool {
+		matches!(
+			(self.send_key, self.newline_key),
+			(SendKey::Enter, NewlineKey::Enter)
+				| (SendKey::CtrlEnter, NewlineKey::CtrlEnter)
+		)
+	}
+
+	//送信キーを変える。改行キーと競合する場合は改行側をShift+Enterへずらし、
+	//どちらの操作も効く状態を保つ
+	fn with_send_key(&self, send_key: SendKey) -> Settings {
+		let mut settings = *self;
+		settings.send_key = send_key;
+		if settings.has_conflict() {
+			settings.newline_key = NewlineKey::ShiftEnter;
+		}
+		settings
+	}
+
+	//改行キーを変える。送信キーと競合する場合は送信側をもう一方へずらす
+	fn with_newline_key(&self, newline_key: NewlineKey) -> Settings {
+		let mut settings = *self;
+		settings.newline_key = newline_key;
+		if settings.has_conflict() {
+			settings.send_key = match settings.send_key {
+				SendKey::Enter => SendKey::CtrlEnter,
+				SendKey::CtrlEnter => SendKey::Enter,
+			};
+		}
+		settings
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKeyAction {
+	Send,
+	Newline,
+	Proceed,
+}
+
+//Enter系キーの振り分け。primaryはCtrlキー(macOSでは⌘キー)。
+//Shift+Ctrl+Enterのような未定義の組み合わせはTextViewの既定処理へ素通しする
+fn entry_key_action(settings: Settings, shift: bool, primary: bool) -> EntryKeyAction {
+	let is_send = match (shift, primary) {
+		(false, false) => settings.send_key == SendKey::Enter,
+		(false, true) => settings.send_key == SendKey::CtrlEnter,
+		_ => false,
+	};
+	if is_send {
+		return EntryKeyAction::Send;
+	}
+	let is_newline = match (shift, primary) {
+		(true, false) => settings.newline_key == NewlineKey::ShiftEnter,
+		(false, false) => settings.newline_key == NewlineKey::Enter,
+		(false, true) => settings.newline_key == NewlineKey::CtrlEnter,
+		(true, true) => false,
+	};
+	if is_newline {
+		return EntryKeyAction::Newline;
+	}
+	EntryKeyAction::Proceed
+}
+
+//プルダウンの表記。macOSではCtrl=⌘、Enter=↵、Shift=⇧
+#[cfg(target_os = "macos")]
+fn send_key_label_list() -> [&'static str; 2] {
+	["↵で送信", "⌘+↵で送信"]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn send_key_label_list() -> [&'static str; 2] {
+	["Enterで送信", "Ctrl+Enterで送信"]
+}
+
+#[cfg(target_os = "macos")]
+fn newline_key_label_list() -> [&'static str; 3] {
+	["⇧+↵で改行", "↵で改行", "⌘+↵で改行"]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn newline_key_label_list() -> [&'static str; 3] {
+	["Shift+Enterで改行", "Enterで改行", "Ctrl+Enterで改行"]
+}
+
+fn send_key_index(send_key: SendKey) -> u32 {
+	match send_key {
+		SendKey::Enter => 0,
+		SendKey::CtrlEnter => 1,
+	}
+}
+
+fn send_key_from_index(index: u32) -> SendKey {
+	match index {
+		1 => SendKey::CtrlEnter,
+		_ => SendKey::Enter,
+	}
+}
+
+fn newline_key_index(newline_key: NewlineKey) -> u32 {
+	match newline_key {
+		NewlineKey::ShiftEnter => 0,
+		NewlineKey::Enter => 1,
+		NewlineKey::CtrlEnter => 2,
+	}
+}
+
+fn newline_key_from_index(index: u32) -> NewlineKey {
+	match index {
+		1 => NewlineKey::Enter,
+		2 => NewlineKey::CtrlEnter,
+		_ => NewlineKey::ShiftEnter,
+	}
+}
+
 enum Job {
 	DmList(ApiResult),
 	GroupList(ApiResult),
@@ -109,6 +311,7 @@ struct Profile {
 
 struct App {
 	config: Config,
+	settings: Settings,
 	auth: Auth,
 	window: gtk::Window,
 	group_bar: gtk::Box,
@@ -1734,13 +1937,34 @@ fn on_entry_key_press(
 		return glib::Propagation::Proceed;
 	}
 	match key {
-		//Enterで送信、Shift+Enterで改行(複数行入力・ペーストはそのまま送る)
+		//送信・改行の割り当ては設定に従う(既定はEnterで送信、Shift+Enterで改行。
+		//複数行入力・ペーストはそのまま送る)
 		gdk::Key::Return | gdk::Key::KP_Enter => {
-			if state.contains(gdk::ModifierType::SHIFT_MASK) {
-				return glib::Propagation::Proceed;
+			let settings = app.borrow().settings;
+			//macOSではCtrlの代わりに⌘キーで判定する
+			#[cfg(target_os = "macos")]
+			let primary = state.contains(gdk::ModifierType::META_MASK);
+			#[cfg(not(target_os = "macos"))]
+			let primary = state.contains(gdk::ModifierType::CONTROL_MASK);
+			let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+			match entry_key_action(settings, shift, primary) {
+				EntryKeyAction::Send => {
+					on_send(app);
+					glib::Propagation::Stop
+				}
+				EntryKeyAction::Newline => {
+					if primary {
+						//Ctrl+Enter(macOSでは⌘+↵)はTextViewの既定では
+						//改行にならないため、自分で入れる
+						app.borrow().entry.buffer().insert_at_cursor("\n");
+						glib::Propagation::Stop
+					} else {
+						//Enter・Shift+Enterの改行はTextViewの既定処理に任せる
+						glib::Propagation::Proceed
+					}
+				}
+				EntryKeyAction::Proceed => glib::Propagation::Proceed,
 			}
-			on_send(app);
-			glib::Propagation::Stop
 		}
 		gdk::Key::Up => {
 			let mut borrowed = app.borrow_mut();
@@ -2908,25 +3132,119 @@ fn show_join_request_dialog(app: &SharedApp, group_id: i64, root: &Value) {
 }
 
 //---------- 設定ウィンドウ ----------
+//設定を反映して保存する。保存に失敗したら統一エラー表示で知らせる
+//(その場の反映自体は済んでいる)
+fn apply_settings(app: &SharedApp, settings: Settings) {
+	let config_dir = {
+		let mut borrowed = app.borrow_mut();
+		borrowed.settings = settings;
+		borrowed.config.config_dir.clone()
+	};
+	if let Err(error) = settings.save(&config_dir) {
+		show_error(
+			&app.borrow(),
+			&format!("設定を保存できませんでした: {}", error),
+		);
+	}
+}
+
+fn settings_page_grid() -> gtk::Grid {
+	let grid = gtk::Grid::new();
+	grid.set_row_spacing(8);
+	grid.set_column_spacing(12);
+	grid.set_margin_start(12);
+	grid.set_margin_end(12);
+	grid.set_margin_top(12);
+	grid.set_margin_bottom(12);
+	grid.set_valign(gtk::Align::Start);
+	grid
+}
+
+fn settings_row_label(text: &str) -> gtk::Label {
+	let label = gtk::Label::new(Some(text));
+	label.set_halign(gtk::Align::Start);
+	label
+}
+
 fn show_settings(app: &SharedApp) {
 	let window = gtk::Window::new();
 	window.set_title(Some("設定"));
 	window.set_default_size(480, 360);
 	window.set_transient_for(Some(&app.borrow().window));
 	let notebook = gtk::Notebook::new();
-	for category in ["一般", "外観", "アカウント", "接続"] {
-		let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
-		page.set_margin_start(12);
-		page.set_margin_end(12);
-		page.set_margin_top(12);
-		let label = gtk::Label::new(Some(match category {
-			"アカウント" => "アカウント設定は未実装です",
-			"接続" => "接続先は環境変数 RUMICHAT_* で変更できます",
-			_ => "未実装です",
-		}));
-		page.append(&label);
-		notebook.append_page(&page, Some(&gtk::Label::new(Some(category))));
+
+	//チャット:送信・改行キーの割り当て
+	let chat_page = settings_page_grid();
+	let send_dropdown = gtk::DropDown::from_strings(&send_key_label_list());
+	send_dropdown.set_hexpand(true);
+	let newline_dropdown = gtk::DropDown::from_strings(&newline_key_label_list());
+	newline_dropdown.set_hexpand(true);
+	{
+		let settings = app.borrow().settings;
+		send_dropdown.set_selected(send_key_index(settings.send_key));
+		newline_dropdown.set_selected(newline_key_index(settings.newline_key));
 	}
+	chat_page.attach(&settings_row_label("送信"), 0, 0, 1, 1);
+	chat_page.attach(&send_dropdown, 1, 0, 1, 1);
+	chat_page.attach(&settings_row_label("改行"), 0, 1, 1, 1);
+	chat_page.attach(&newline_dropdown, 1, 1, 1, 1);
+	notebook.append_page(&chat_page, Some(&gtk::Label::new(Some("チャット"))));
+
+	//競合解消でもう片方のプルダウンを動かすとき、変更通知が
+	//再入しないようにするためのガード
+	let updating = Rc::new(Cell::new(false));
+	let sync_dropdown_list = {
+		let send_dropdown = send_dropdown.clone();
+		let newline_dropdown = newline_dropdown.clone();
+		let updating = updating.clone();
+		move |settings: Settings| {
+			updating.set(true);
+			send_dropdown.set_selected(send_key_index(settings.send_key));
+			newline_dropdown.set_selected(newline_key_index(settings.newline_key));
+			updating.set(false);
+		}
+	};
+	{
+		let app = app.clone();
+		let updating = updating.clone();
+		let sync_dropdown_list = sync_dropdown_list.clone();
+		send_dropdown.connect_selected_notify(move |dropdown| {
+			if updating.get() {
+				return;
+			}
+			let settings = app
+				.borrow()
+				.settings
+				.with_send_key(send_key_from_index(dropdown.selected()));
+			sync_dropdown_list(settings);
+			apply_settings(&app, settings);
+		});
+	}
+	{
+		let app = app.clone();
+		let updating = updating.clone();
+		newline_dropdown.connect_selected_notify(move |dropdown| {
+			if updating.get() {
+				return;
+			}
+			let settings = app
+				.borrow()
+				.settings
+				.with_newline_key(newline_key_from_index(dropdown.selected()));
+			sync_dropdown_list(settings);
+			apply_settings(&app, settings);
+		});
+	}
+
+	//情報:アプリバージョン
+	let info_page = settings_page_grid();
+	let version_label = gtk::Label::new(Some(env!("CARGO_PKG_VERSION")));
+	version_label.set_halign(gtk::Align::Start);
+	version_label.set_selectable(true);
+	info_page.attach(&settings_row_label("アプリバージョン"), 0, 0, 1, 1);
+	info_page.attach(&version_label, 1, 0, 1, 1);
+	notebook.append_page(&info_page, Some(&gtk::Label::new(Some("情報"))));
+
 	window.set_child(Some(&notebook));
 	window.present();
 }
@@ -3408,6 +3726,7 @@ fn build_ui_and_run(
 	let (stream_sender, stream_receiver) = channel::<StreamMessage>();
 
 	let app: SharedApp = Rc::new(RefCell::new(App {
+		settings: Settings::load(&config.config_dir),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
@@ -3707,6 +4026,106 @@ fn open_dm_by_uid(app: &SharedApp) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn settings_parse_and_serialize() {
+		assert_eq!(Settings::parse(""), Settings::default());
+		assert_eq!(
+			Settings::parse("send_key=ctrl_enter\nnewline_key=enter\n"),
+			Settings {
+				send_key: SendKey::CtrlEnter,
+				newline_key: NewlineKey::Enter,
+			}
+		);
+		//未知のキー・値は既定値のまま
+		assert_eq!(
+			Settings::parse("unknown=1\nsend_key=bogus\n"),
+			Settings::default()
+		);
+		//競合した保存内容は送信優先で改行が既定へ戻る
+		assert_eq!(
+			Settings::parse("send_key=enter\nnewline_key=enter\n"),
+			Settings::default()
+		);
+		let settings = Settings {
+			send_key: SendKey::CtrlEnter,
+			newline_key: NewlineKey::CtrlEnter,
+		};
+		assert_eq!(
+			Settings::parse(&settings.serialize()).send_key,
+			SendKey::CtrlEnter
+		);
+		let settings = Settings {
+			send_key: SendKey::Enter,
+			newline_key: NewlineKey::CtrlEnter,
+		};
+		assert_eq!(Settings::parse(&settings.serialize()), settings);
+	}
+
+	#[test]
+	fn settings_conflict_resolution() {
+		//送信を改行と競合させると改行がShift+Enterへずれる
+		let settings = Settings {
+			send_key: SendKey::Enter,
+			newline_key: NewlineKey::CtrlEnter,
+		}
+		.with_send_key(SendKey::CtrlEnter);
+		assert_eq!(settings.newline_key, NewlineKey::ShiftEnter);
+		//改行を送信と競合させると送信がもう一方へずれる
+		let settings = Settings::default().with_newline_key(NewlineKey::Enter);
+		assert_eq!(settings.send_key, SendKey::CtrlEnter);
+		assert_eq!(settings.newline_key, NewlineKey::Enter);
+		let settings = settings.with_newline_key(NewlineKey::CtrlEnter);
+		assert_eq!(settings.send_key, SendKey::Enter);
+		assert_eq!(settings.newline_key, NewlineKey::CtrlEnter);
+		//競合しない変更はもう片方を動かさない
+		let settings = Settings::default().with_send_key(SendKey::CtrlEnter);
+		assert_eq!(settings.newline_key, NewlineKey::ShiftEnter);
+	}
+
+	#[test]
+	fn entry_key_action_assignment() {
+		//既定:Enter送信、Shift+Enter改行、Ctrl+Enterは素通し
+		let settings = Settings::default();
+		assert_eq!(
+			entry_key_action(settings, false, false),
+			EntryKeyAction::Send
+		);
+		assert_eq!(
+			entry_key_action(settings, true, false),
+			EntryKeyAction::Newline
+		);
+		assert_eq!(
+			entry_key_action(settings, false, true),
+			EntryKeyAction::Proceed
+		);
+		assert_eq!(
+			entry_key_action(settings, true, true),
+			EntryKeyAction::Proceed
+		);
+		//Ctrl+Enter送信、Enter改行
+		let settings = Settings {
+			send_key: SendKey::CtrlEnter,
+			newline_key: NewlineKey::Enter,
+		};
+		assert_eq!(
+			entry_key_action(settings, false, true),
+			EntryKeyAction::Send
+		);
+		assert_eq!(
+			entry_key_action(settings, false, false),
+			EntryKeyAction::Newline
+		);
+		//Enter送信、Ctrl+Enter改行
+		let settings = Settings {
+			send_key: SendKey::Enter,
+			newline_key: NewlineKey::CtrlEnter,
+		};
+		assert_eq!(
+			entry_key_action(settings, false, true),
+			EntryKeyAction::Newline
+		);
+	}
 
 	#[test]
 	fn default_icon_has_opaque_pixels() {
