@@ -121,7 +121,10 @@ struct App {
 	msg_list: gtk::ListBox,
 	msg_scroll: gtk::ScrolledWindow,
 	right_stack: gtk::Stack,
-	entry: gtk::Entry,
+	entry: gtk::TextView,
+	//メイン入力欄でIMEプリエディット中か。変換中のEnter確定や
+	//候補選択の上下キーを送信・編集操作と取り違えないため
+	entry_preedit_active: Rc<Cell<bool>>,
 	send_button: gtk::Button,
 	self_icon: gtk::Image,
 	self_name: gtk::Label,
@@ -1016,11 +1019,21 @@ fn set_selectable_label_markup(label: &gtk::Label, markup: &str) {
 	label.set_markup(markup);
 }
 
-//Entryのプログラム的テキスト置換。IMのプリエディット状態が残ったまま
-//置き換えるとmacOSでPangoのassertionを誘発しうるため、先にリセットする
-fn set_entry_text(entry: &gtk::Entry, text: &str) {
+//メイン入力欄(TextView)の現在テキスト
+fn entry_text(entry: &gtk::TextView) -> String {
+	let buffer = entry.buffer();
+	buffer
+		.text(&buffer.start_iter(), &buffer.end_iter(), false)
+		.to_string()
+}
+
+//メイン入力欄のプログラム的テキスト置換。IMのプリエディット状態が
+//残ったまま置き換えないよう、先にリセットする。カーソルは末尾へ置く
+fn set_entry_text(entry: &gtk::TextView, text: &str) {
 	entry.reset_im_context();
-	entry.set_text(text);
+	let buffer = entry.buffer();
+	buffer.set_text(text);
+	buffer.place_cursor(&buffer.end_iter());
 }
 
 //選択可能にして、フォーカスが外れたら選択を解除する。
@@ -1571,7 +1584,7 @@ fn on_send(app: &SharedApp) {
 			Some(id) => id,
 			None => return,
 		};
-		(room_id, borrowed.entry.text().to_string())
+		(room_id, entry_text(&borrowed.entry))
 	};
 	if text_is_blank(&text) {
 		return;
@@ -1688,7 +1701,6 @@ fn enter_editing(app: &mut App, row_index: usize) {
 	app.editing_message_id = row.message_id;
 	app.editing_original_text = row.text.clone();
 	set_entry_text(&app.entry, &row.text);
-	app.entry.set_position(-1);
 	app.send_button.set_label("決定");
 	clear_editing_highlight(app);
 	app.rows[row_index].row.set_widget_name("message-row-editing");
@@ -1712,12 +1724,28 @@ fn editable_row_index_list(app: &App) -> Vec<usize> {
 		.collect()
 }
 
-fn on_entry_key_press(app: &SharedApp, key: gdk::Key) -> glib::Propagation {
+fn on_entry_key_press(
+	app: &SharedApp,
+	key: gdk::Key,
+	state: gdk::ModifierType,
+) -> glib::Propagation {
+	//IME変換中は確定・候補選択のキーをIMへそのまま渡す
+	if app.borrow().entry_preedit_active.get() {
+		return glib::Propagation::Proceed;
+	}
 	match key {
+		//Enterで送信、Shift+Enterで改行(複数行入力・ペーストはそのまま送る)
+		gdk::Key::Return | gdk::Key::KP_Enter => {
+			if state.contains(gdk::ModifierType::SHIFT_MASK) {
+				return glib::Propagation::Proceed;
+			}
+			on_send(app);
+			glib::Propagation::Stop
+		}
 		gdk::Key::Up => {
 			let mut borrowed = app.borrow_mut();
 			if borrowed.editing_active == false {
-				if borrowed.entry.text().is_empty() == false {
+				if entry_text(&borrowed.entry).is_empty() == false {
 					return glib::Propagation::Proceed;
 				}
 				let index_list = editable_row_index_list(&borrowed);
@@ -1729,7 +1757,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::Key) -> glib::Propagation {
 				return glib::Propagation::Proceed;
 			}
 			//書き換えた後は遡らない
-			if borrowed.entry.text() != borrowed.editing_original_text {
+			if entry_text(&borrowed.entry) != borrowed.editing_original_text {
 				return glib::Propagation::Stop;
 			}
 			let current_index = borrowed.rows.iter().position(|row| {
@@ -1760,7 +1788,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::Key) -> glib::Propagation {
 			if borrowed.editing_active == false {
 				return glib::Propagation::Proceed;
 			}
-			if borrowed.entry.text() != borrowed.editing_original_text {
+			if entry_text(&borrowed.entry) != borrowed.editing_original_text {
 				return glib::Propagation::Stop;
 			}
 			let current_index = borrowed.rows.iter().position(|row| {
@@ -1812,7 +1840,7 @@ fn start_editing_message(app: &SharedApp, message_id: i64) {
 	if borrowed.editing_active {
 		return;
 	}
-	borrowed.editing_saved_draft = borrowed.entry.text().to_string();
+	borrowed.editing_saved_draft = entry_text(&borrowed.entry);
 	if let Some(index) = borrowed
 		.rows
 		.iter()
@@ -1826,7 +1854,7 @@ fn commit_editing(app: &SharedApp) {
 	let (edited_text, original_text, dummy_token, message_id, room_id) = {
 		let borrowed = app.borrow();
 		(
-			borrowed.entry.text().to_string(),
+			entry_text(&borrowed.entry),
 			borrowed.editing_original_text.clone(),
 			borrowed.editing_dummy_token,
 			borrowed.editing_message_id,
@@ -2689,7 +2717,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 				remove_dummy(app, token);
 				if let Some(text) = text {
 					let borrowed = app.borrow();
-					if borrowed.entry.text().is_empty() {
+					if entry_text(&borrowed.entry).is_empty() {
 						set_entry_text(&borrowed.entry, &text);
 					}
 				}
@@ -3187,7 +3215,9 @@ fn build_ui_and_run(
 		#left-header { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
 		#left-list row:selected { background: #BFE3F2; color: #000; box-shadow: inset 4px 0 #1E88C7; }\n\
 		#left-list row:selected label { color: #000; font-weight: bold; }\n\
-		#message-row-editing { background: #FFF8DC; }\n",
+		#message-row-editing { background: #FFF8DC; }\n\
+		#entry-scroll { border: 1px solid #B0B0B0; border-radius: 6px; background: #FFF; }\n\
+		#entry-placeholder { color: #888; }\n",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
@@ -3332,10 +3362,40 @@ fn build_ui_and_run(
 	entry_hbox.set_margin_top(6);
 	entry_hbox.set_margin_bottom(6);
 	let plus_button = gtk::Button::with_label("+");
-	let entry = gtk::Entry::new();
+	//メイン入力欄はTextView。macOSのGTK4 quartz IMは確定時に
+	//commitがpreedit_changedより先に出るため、GtkText(Entry)経路だと
+	//古いカーソル位置でPangoのassertionが出る。TextViewはその経路を通らない。
+	//複数行入力・ペーストもそのまま許容する
+	let entry = gtk::TextView::new();
+	entry.set_wrap_mode(gtk::WrapMode::WordChar);
+	entry.set_left_margin(6);
+	entry.set_right_margin(6);
+	entry.set_top_margin(4);
+	entry.set_bottom_margin(4);
+	entry.set_accepts_tab(false);
+	let entry_placeholder = gtk::Label::new(Some("メッセージを入力…"));
+	entry_placeholder.set_widget_name("entry-placeholder");
+	entry_placeholder.set_halign(gtk::Align::Start);
+	entry_placeholder.set_valign(gtk::Align::Start);
+	entry_placeholder.set_margin_start(8);
+	entry_placeholder.set_margin_top(5);
+	entry_placeholder.set_can_target(false);
+	let entry_overlay = gtk::Overlay::new();
+	entry_overlay.set_child(Some(&entry));
+	entry_overlay.add_overlay(&entry_placeholder);
+	let entry_scroll = gtk::ScrolledWindow::new();
+	entry_scroll.set_widget_name("entry-scroll");
+	entry_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+	entry_scroll.set_min_content_height(32);
+	//通常は1行、Shift+Enterの改行で最大4行まで広がり、それ以上はスクロール
+	entry_scroll.set_max_content_height(92);
+	entry_scroll.set_propagate_natural_height(true);
+	entry_scroll.set_child(Some(&entry_overlay));
 	let send_button = gtk::Button::with_label("送信");
+	send_button.set_valign(gtk::Align::End);
+	plus_button.set_valign(gtk::Align::End);
 	pack_start(&entry_hbox, &plus_button, false, false, 0);
-	pack_start(&entry_hbox, &entry, true, true, 0);
+	pack_start(&entry_hbox, &entry_scroll, true, true, 0);
 	pack_start(&entry_hbox, &send_button, false, false, 0);
 	pack_start(&chat_pane, &entry_hbox, false, false, 0);
 	right_stack.add_named(&chat_pane, Some("chat"));
@@ -3362,6 +3422,7 @@ fn build_ui_and_run(
 		msg_scroll: msg_scroll.clone(),
 		right_stack,
 		entry: entry.clone(),
+		entry_preedit_active: Rc::new(Cell::new(false)),
 		send_button: send_button.clone(),
 		self_icon,
 		self_name,
@@ -3433,17 +3494,29 @@ fn build_ui_and_run(
 	window.add_controller(press_controller);
 	let app_send = app.clone();
 	send_button.connect_clicked(move |_| on_send(&app_send));
-	let app_entry = app.clone();
-	entry.connect_activate(move |_| on_send(&app_entry));
 	let app_key = app.clone();
 	let key_controller = gtk::EventControllerKey::new();
-	//Entry自身のキー処理より先に拾う(上矢印編集・Escキャンセル用)。
-	//IMEの変換中キーはIMコンテキストが先に処理するため、ここへは来ない
+	//TextView自身のキー処理より先に拾う(Enter送信・上矢印編集・Escキャンセル用)。
+	//IME変換中かどうかはpreedit-changedで追跡し、変換中は素通しする
 	key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-	key_controller.connect_key_pressed(move |_, key, _, _| {
-		on_entry_key_press(&app_key, key)
+	key_controller.connect_key_pressed(move |_, key, _, state| {
+		on_entry_key_press(&app_key, key, state)
 	});
 	entry.add_controller(key_controller);
+	let entry_preedit_active = app.borrow().entry_preedit_active.clone();
+	let entry_placeholder_preedit = entry_placeholder.clone();
+	let entry_buffer_preedit = entry.buffer();
+	entry.connect_preedit_changed(move |_, preedit| {
+		entry_preedit_active.set(preedit.is_empty() == false);
+		//プリエディット表示とプレースホルダが重ならないようにする
+		entry_placeholder_preedit
+			.set_visible(preedit.is_empty() && entry_buffer_preedit.char_count() == 0);
+	});
+	//プレースホルダは本文が空のときだけ出す
+	let entry_placeholder_clone = entry_placeholder.clone();
+	entry.buffer().connect_changed(move |buffer| {
+		entry_placeholder_clone.set_visible(buffer.char_count() == 0);
+	});
 	let app_plus = app.clone();
 	plus_button.connect_clicked(move |button| show_create_menu(&app_plus, button));
 	let app_left_menu = app.clone();
