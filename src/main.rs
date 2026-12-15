@@ -1,4 +1,4 @@
-//るみチャットクライアント(Rust+GTK3)
+//るみチャットクライアント(Rust+GTK4、libadwaitaは使わない)
 //C版chat-client.cの移植。機能はREADME参照
 //真偽値の否定は!ではなく==falseと書く作法のため、clippyのbool_comparisonだけ許可する
 #![allow(clippy::bool_comparison)]
@@ -7,7 +7,10 @@
 mod net;
 mod rsdf;
 
+use gdk::prelude::GdkCairoContextExt;
 use gtk::prelude::*;
+use glib::translate::{FromGlib, IntoGlib};
+use gtk::{cairo, gdk, gdk_pixbuf, glib, pango};
 use net::{Auth, Config, StreamMessage};
 use rsdf::Value;
 use std::cell::{Cell, RefCell};
@@ -165,7 +168,7 @@ struct App {
 	//過去履歴の挿入中は下端追従を止める
 	inserting_older: bool,
 	//モーダルダイアログ表示中はジョブ・イベント処理を止めるための深さ。
-	//dialog.run()は入れ子のメインループを回すので、表示中にポーリングが
+	//run_dialogは入れ子のメインループを回すので、表示中にポーリングが
 	//発火するとborrow保持中のAppをborrow_mutしてpanicがCフレームを貫通する。
 	//borrow外で読める形にする
 	modal_depth: Rc<Cell<i32>>,
@@ -178,6 +181,161 @@ struct App {
 }
 
 type SharedApp = Rc<RefCell<App>>;
+
+//---------- GTK4移行ヘルパー ----------
+//Box::pack_startの代替。expandは向きに応じてhexpand/vexpandへ、
+//paddingは向きに応じた両側マージンへ読み替える
+fn pack_start(
+	parent: &gtk::Box,
+	child: &impl IsA<gtk::Widget>,
+	expand: bool,
+	_fill: bool,
+	padding: u32,
+) {
+	if expand {
+		if parent.orientation() == gtk::Orientation::Horizontal {
+			child.set_hexpand(true);
+		} else {
+			child.set_vexpand(true);
+		}
+	}
+	if padding > 0 {
+		if parent.orientation() == gtk::Orientation::Horizontal {
+			child.set_margin_start(padding as i32);
+			child.set_margin_end(padding as i32);
+		} else {
+			child.set_margin_top(padding as i32);
+			child.set_margin_bottom(padding as i32);
+		}
+	}
+	parent.append(child);
+}
+
+//Container::childrenの代替
+fn children_of(widget: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
+	let mut list = Vec::new();
+	let mut child = widget.first_child();
+	while let Some(current) = child {
+		child = current.next_sibling();
+		list.push(current);
+	}
+	list
+}
+
+//Dialog::runの代替。responseシグナルで入れ子メインループを止めて同期化する。
+//モーダル表示中のポーリング停止は呼び出し側のmodal_depthが担う
+fn run_dialog(dialog: &impl IsA<gtk::Dialog>) -> gtk::ResponseType {
+	let dialog = dialog.upcast_ref::<gtk::Dialog>();
+	let main_loop = glib::MainLoop::new(None, false);
+	let response_cell = Rc::new(Cell::new(gtk::ResponseType::None.into_glib()));
+	let response_clone = response_cell.clone();
+	let loop_clone = main_loop.clone();
+	dialog.connect_response(move |_, response| {
+		response_clone.set(response.into_glib());
+		loop_clone.quit();
+	});
+	dialog.present();
+	main_loop.run();
+	//responseシグナルで受けた値そのものなので安全
+	unsafe { gtk::ResponseType::from_glib(response_cell.get()) }
+}
+
+//Menu/MenuItemの代替。Popoverにボタンを縦に並べる素のGTK4メニュー。
+//項目は(ラベル, 有効か, 押したときの処理)
+type PopoverMenuItemList = Vec<(&'static str, bool, Box<dyn Fn()>)>;
+fn show_popover_menu(
+	parent: &impl IsA<gtk::Widget>,
+	pointing: Option<gdk::Rectangle>,
+	item_list: PopoverMenuItemList,
+) {
+	let popover = gtk::Popover::new();
+	let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	for (label, sensitive, action) in item_list {
+		let button = gtk::Button::with_label(label);
+		button.set_has_frame(false);
+		if let Some(child) = button.child() {
+			child.set_halign(gtk::Align::Start);
+		}
+		button.set_sensitive(sensitive);
+		let popover_clone = popover.clone();
+		button.connect_clicked(move |_| {
+			popover_clone.popdown();
+			action();
+		});
+		vbox.append(&button);
+	}
+	popover.set_child(Some(&vbox));
+	popover.set_parent(parent);
+	if let Some(rectangle) = pointing {
+		popover.set_pointing_to(Some(&rectangle));
+	}
+	popover.popup();
+}
+
+//cairoサーフェス(ARGB32・事前乗算)をPixbuf(RGBA)へ変換する。
+//GTK3のgdk::pixbuf_get_from_surfaceの代替
+fn surface_to_pixbuf(surface: &mut cairo::ImageSurface, size: i32) -> gdk_pixbuf::Pixbuf {
+	surface.flush();
+	let stride = surface.stride();
+	let mut data = vec![0u8; (size * size * 4) as usize];
+	{
+		//data()はサーフェスの参照が他に残っていると失敗するため、
+		//cloneせず所有者から直接読む
+		let source = surface.data().expect("surface data");
+		for y in 0..size {
+			for x in 0..size {
+				let src = (y * stride + x * 4) as usize;
+				let dst = ((y * size + x) * 4) as usize;
+				if src + 3 >= source.len() {
+					continue;
+				}
+				//ARGB32はリトルエンディアンでB,G,R,A順・事前乗算済み
+				let (b, g, r, a) = (
+					source[src] as u32,
+					source[src + 1] as u32,
+					source[src + 2] as u32,
+					source[src + 3] as u32,
+				);
+				let unpremultiply = |value: u32| -> u8 {
+					((value * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8
+				};
+				data[dst] = unpremultiply(r);
+				data[dst + 1] = unpremultiply(g);
+				data[dst + 2] = unpremultiply(b);
+				data[dst + 3] = a as u8;
+			}
+		}
+	}
+	gdk_pixbuf::Pixbuf::from_mut_slice(
+		data,
+		gdk_pixbuf::Colorspace::Rgb,
+		true,
+		8,
+		size,
+		size,
+		size * 4,
+	)
+}
+
+//Image::from_pixbuf / set_from_pixbufの代替(Texture経由)
+fn make_icon_image(pixbuf: &gdk_pixbuf::Pixbuf) -> gtk::Image {
+	let image = gtk::Image::new();
+	set_icon_image(&image, pixbuf);
+	image
+}
+
+fn set_icon_image(image: &gtk::Image, pixbuf: &gdk_pixbuf::Pixbuf) {
+	image.set_paintable(Some(&gdk::Texture::for_pixbuf(pixbuf)));
+	image.set_pixel_size(pixbuf.width());
+}
+
+//gtk::events_pending / main_iterationの代替
+fn pump_main_context() {
+	while glib::MainContext::default().pending() {
+		glib::MainContext::default().iteration(false);
+	}
+}
+
 
 fn value_i64(value: Option<&Value>) -> Option<i64> {
 	value.and_then(|v| v.as_i64())
@@ -439,12 +597,12 @@ fn show_error(app: &App, detail: &str) {
 		gtk::DialogFlags::MODAL,
 		gtk::MessageType::Error,
 		gtk::ButtonsType::Ok,
-		&format!("エラーが発生しました。\n▼詳細\n{}", detail),
+		format!("エラーが発生しました。\n▼詳細\n{}", detail),
 	);
 	app.modal_depth.set(app.modal_depth.get() + 1);
-	dialog.run();
+	run_dialog(&dialog);
 	app.modal_depth.set(app.modal_depth.get() - 1);
-	dialog.close();
+	dialog.destroy();
 }
 
 fn prompt_text(app: &App, title: &str, label_text: &str) -> Option<String> {
@@ -457,14 +615,13 @@ fn prompt_text(app: &App, title: &str, label_text: &str) -> Option<String> {
 	let content = dialog.content_area();
 	let label = gtk::Label::new(Some(label_text));
 	let entry = gtk::Entry::new();
-	content.add(&label);
-	content.add(&entry);
-	dialog.show_all();
+	content.append(&label);
+	content.append(&entry);
 	app.modal_depth.set(app.modal_depth.get() + 1);
-	let response = dialog.run();
+	let response = run_dialog(&dialog);
 	app.modal_depth.set(app.modal_depth.get() - 1);
 	let text = entry.text().to_string();
-	dialog.close();
+	dialog.destroy();
 	if response == gtk::ResponseType::Ok && text.trim().is_empty() == false {
 		Some(text)
 	} else {
@@ -671,7 +828,7 @@ fn make_circular_pixbuf(source: &gdk_pixbuf::Pixbuf, size: i32) -> gdk_pixbuf::P
 	let scaled = source
 		.scale_simple(size, size, gdk_pixbuf::InterpType::Bilinear)
 		.unwrap_or_else(|| source.clone());
-	let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size)
+	let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size)
 		.expect("surface");
 	{
 		let context = cairo::Context::new(&surface).expect("context");
@@ -686,12 +843,11 @@ fn make_circular_pixbuf(source: &gdk_pixbuf::Pixbuf, size: i32) -> gdk_pixbuf::P
 		context.set_source_pixbuf(&scaled, 0.0, 0.0);
 		let _ = context.paint();
 	}
-	gdk::pixbuf_get_from_surface(&surface, 0, 0, size, size)
-		.unwrap_or_else(|| scaled.clone())
+surface_to_pixbuf(&mut surface, size)
 }
 
 fn make_default_icon(user_id: i64, name: &str, size: i32) -> gdk_pixbuf::Pixbuf {
-	let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size)
+	let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size)
 		.expect("surface");
 	{
 		let context = cairo::Context::new(&surface).expect("context");
@@ -722,8 +878,7 @@ fn make_default_icon(user_id: i64, name: &str, size: i32) -> gdk_pixbuf::Pixbuf 
 			let _ = context.show_text(&initial);
 		}
 	}
-	gdk::pixbuf_get_from_surface(&surface, 0, 0, size, size)
-		.expect("pixbuf")
+surface_to_pixbuf(&mut surface, size)
 }
 
 fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
@@ -810,14 +965,14 @@ impl App {
 		let pixbuf = self.icon_pixbuf(user_id, 36);
 		for row in &self.rows {
 			if row.user_id == user_id {
-				row.icon.set_from_pixbuf(Some(&pixbuf));
+				set_icon_image(&row.icon, &pixbuf);
 				self.update_row_head(row);
 			}
 		}
 		if user_id == self.self_user_id {
 			self.self_name.set_text(&name);
 			let self_pixbuf = self.icon_pixbuf(user_id, 40);
-			self.self_icon.set_from_pixbuf(Some(&self_pixbuf));
+			set_icon_image(&self.self_icon, &self_pixbuf);
 		}
 		self.rebuild_left_list();
 		self.rebuild_member_icons();
@@ -848,18 +1003,25 @@ fn clear_label_selection(label: &gtk::Label) {
 //他の場所をクリックしたときに選択が残らないようにするため
 fn make_label_selectable(label: &gtk::Label, app: &SharedApp) {
 	label.set_selectable(true);
-	label.connect_focus_out_event(|label, _| {
-		clear_label_selection(label);
-		glib::Propagation::Proceed
+	let focus_controller = gtk::EventControllerFocus::new();
+	let label_clone = label.clone();
+	focus_controller.connect_leave(move |_| {
+		clear_label_selection(&label_clone);
 	});
+	label.add_controller(focus_controller);
 	//クリックしたことを記録する。window側の選択解除がこのイベントだけ素通しし、
-	//ダブルクリックの単語選択・トリプルクリックの行選択を消さないようにするため
+	//ダブルクリックの単語選択・トリプルクリックの行選択を消さないようにするため。
+	//座標はサーフェス座標で、window側も同じ値を見る
 	let selection_label_press = app.borrow().selection_label_press.clone();
-	label.connect_button_press_event(move |_, event| {
-		let (root_x, root_y) = event.root_coords().unwrap_or((0.0, 0.0));
-		selection_label_press.set((event.time(), root_x as i32, root_y as i32));
+	let press_controller = gtk::EventControllerLegacy::new();
+	press_controller.connect_event(move |_, event| {
+		if event.event_type() == gdk::EventType::ButtonPress {
+			let (x, y) = event.position().unwrap_or((0.0, 0.0));
+			selection_label_press.set((event.time(), x as i32, y as i32));
+		}
 		glib::Propagation::Proceed
 	});
+	label.add_controller(press_controller);
 }
 
 fn make_message_row(
@@ -888,9 +1050,7 @@ fn make_message_row(
 	separator.set_margin_top(7);
 	separator.set_margin_bottom(7);
 	make_label_selectable(&separator, app);
-	//show_allで勝手に表示されないようにする
-	separator.set_no_show_all(true);
-	separator.hide();
+	separator.set_visible(false);
 	let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
 	let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
 	let head = gtk::Label::new(Some(&head_text));
@@ -898,16 +1058,16 @@ fn make_message_row(
 	head.set_ellipsize(pango::EllipsizeMode::End);
 	make_label_selectable(&head, app);
 	let body = gtk::Label::new(None);
-	body.set_line_wrap(true);
+	body.set_wrap(true);
 	//空白の無い長文・長いURLでも途中で折り返す
-	body.set_line_wrap_mode(pango::WrapMode::WordChar);
+	body.set_wrap_mode(pango::WrapMode::WordChar);
 	make_label_selectable(&body, app);
 	body.set_markup(&build_message_markup(text));
 	body.set_halign(gtk::Align::Start);
 	let window_weak = app.borrow().window.downgrade();
 	body.connect_activate_link(move |_, uri| {
 		if let Some(window) = window_weak.upgrade() {
-			let _ = gtk::show_uri_on_window(Some(&window), uri, gtk::current_event_time());
+			gtk::show_uri(Some(&window), uri, gdk::CURRENT_TIME);
 		}
 		glib::Propagation::Stop
 	});
@@ -929,40 +1089,43 @@ fn make_message_row(
 				pos = url_end;
 			}
 			if restored != selected {
-				if let Some(clipboard) = gtk::Clipboard::default(&label.display()) {
-					clipboard.set_text(&restored);
-				}
+				label.clipboard().set_text(&restored);
 			}
 		}
 	});
-	vbox.pack_start(&head, false, false, 0);
-	vbox.pack_start(&body, false, false, 0);
-	let icon = gtk::Image::from_pixbuf(Some(&pixbuf));
+	pack_start(&vbox, &head, false, false, 0);
+	pack_start(&vbox, &body, false, false, 0);
+	let icon = make_icon_image(&pixbuf);
 	icon.set_valign(gtk::Align::Start);
-	hbox.pack_start(&icon, false, false, 0);
-	hbox.pack_start(&vbox, true, true, 0);
+	pack_start(&hbox, &icon, false, false, 0);
+	pack_start(&hbox, &vbox, true, true, 0);
 	hbox.set_margin_start(14);
 	hbox.set_margin_end(14);
 	hbox.set_margin_top(7);
 	hbox.set_margin_bottom(7);
 	let outer_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
-	outer_vbox.pack_start(&separator, false, false, 0);
-	outer_vbox.pack_start(&hbox, false, false, 0);
-	row.add(&outer_vbox);
+	pack_start(&outer_vbox, &separator, false, false, 0);
+	pack_start(&outer_vbox, &hbox, false, false, 0);
+	row.set_child(Some(&outer_vbox));
 	if dummy_token != 0 {
 		row.set_opacity(0.45);
 	}
 	//右クリックメニュー(自分の本物行のみ)
 	let app_clone = app.clone();
-	row.connect_button_press_event(move |row_widget, event| {
-		if event.button() == 3 {
+	let row_clone = row.clone();
+	let press_controller = gtk::EventControllerLegacy::new();
+	//選択可能ラベル自身の右クリックメニュー(Cut/Copy等)より先に拾う
+	press_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+	press_controller.connect_event(move |_, event| {
+		let is_right_press = event.event_type() == gdk::EventType::ButtonPress
+			&& event
+				.downcast_ref::<gdk::ButtonEvent>()
+				.map(|button_event| button_event.button() == 3)
+				.unwrap_or(false);
+		if is_right_press {
 			let (message_id, is_own, is_dummy, edit_pending) = {
 				let borrowed = app_clone.borrow();
-				match borrowed
-					.rows
-					.iter()
-					.find(|r| r.row == *row_widget)
-				{
+				match borrowed.rows.iter().find(|r| r.row == row_clone) {
 					Some(found) => (
 						found.message_id,
 						found.user_id == borrowed.self_user_id,
@@ -973,26 +1136,43 @@ fn make_message_row(
 				}
 			};
 			if is_own && is_dummy == false && edit_pending == false {
-				let menu = gtk::Menu::new();
-				let edit_item = gtk::MenuItem::with_label("編集");
-				let delete_item = gtk::MenuItem::with_label("削除");
+				let (x, y) = event.position().unwrap_or((0.0, 0.0));
+				//座標はサーフェス座標なので、行のローカル座標へ直す
+				let pointing = row_clone
+					.root()
+					.and_then(|root| root.downcast::<gtk::Window>().ok())
+					.and_then(|root_widget| {
+						root_widget.translate_coordinates(&row_clone, x, y)
+					})
+					.map(|(local_x, local_y)| {
+						gdk::Rectangle::new(local_x as i32, local_y as i32, 1, 1)
+					});
 				let app_edit = app_clone.clone();
-				edit_item.connect_activate(move |_| {
-					start_editing_message(&app_edit, message_id);
-				});
 				let app_delete = app_clone.clone();
-				delete_item.connect_activate(move |_| {
-					delete_message(&app_delete, message_id);
-				});
-				menu.append(&edit_item);
-				menu.append(&delete_item);
-				menu.show_all();
-				menu.popup_at_pointer(Some(event));
+				show_popover_menu(
+					&row_clone,
+					pointing,
+					vec![
+						(
+							"編集",
+							true,
+							Box::new(move || start_editing_message(&app_edit, message_id))
+								as Box<dyn Fn()>,
+						),
+						(
+							"削除",
+							true,
+							Box::new(move || delete_message(&app_delete, message_id))
+								as Box<dyn Fn()>,
+						),
+					],
+				);
 			}
 			return glib::Propagation::Stop;
 		}
 		glib::Propagation::Proceed
 	});
+	row.add_controller(press_controller);
 	MessageRow {
 		message_id,
 		user_id,
@@ -1031,17 +1211,17 @@ fn recompute_date_separators(app: &App) {
 	let mut previous_date: Option<&str> = None;
 	for row in &app.rows {
 		if row.date_text.is_empty() {
-			row.separator.hide();
+			row.separator.set_visible(false);
 			continue;
 		}
 		if previous_date == Some(row.date_text.as_str()) {
-			row.separator.hide();
+			row.separator.set_visible(false);
 		} else {
 			let text = format!("----------{}----------", row.date_text);
 			if row.separator.text().as_str() != text {
 				row.separator.set_text(&text);
 			}
-			row.separator.show();
+			row.separator.set_visible(true);
 		}
 		previous_date = Some(row.date_text.as_str());
 	}
@@ -1060,7 +1240,6 @@ fn insert_row_sorted(app: &SharedApp, new_row: MessageRow) {
 	{
 		let mut borrowed = app.borrow_mut();
 		borrowed.msg_list.insert(&new_row.row, position as i32);
-		new_row.row.show_all();
 		borrowed.rows.insert(position, new_row);
 		recompute_date_separators(&borrowed);
 	}
@@ -1199,8 +1378,7 @@ fn add_dummy_message(app: &SharedApp, room_id: i64, text: &str) -> i64 {
 	let row = make_message_row(app, 0, self_user_id, text, "", token);
 	{
 		let mut borrowed = app.borrow_mut();
-		borrowed.msg_list.add(&row.row);
-		row.row.show_all();
+		borrowed.msg_list.append(&row.row);
 		borrowed.rows.push(row);
 		recompute_date_separators(&borrowed);
 	}
@@ -1510,9 +1688,9 @@ fn editable_row_index_list(app: &App) -> Vec<usize> {
 		.collect()
 }
 
-fn on_entry_key_press(app: &SharedApp, key: gdk::keys::Key) -> glib::Propagation {
+fn on_entry_key_press(app: &SharedApp, key: gdk::Key) -> glib::Propagation {
 	match key {
-		gdk::keys::constants::Up => {
+		gdk::Key::Up => {
 			let mut borrowed = app.borrow_mut();
 			if borrowed.editing_active == false {
 				if borrowed.entry.text().is_empty() == false {
@@ -1553,7 +1731,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::keys::Key) -> glib::Propagation
 			}
 			glib::Propagation::Stop
 		}
-		gdk::keys::constants::Down => {
+		gdk::Key::Down => {
 			let mut borrowed = app.borrow_mut();
 			if borrowed.editing_active == false {
 				return glib::Propagation::Proceed;
@@ -1591,7 +1769,7 @@ fn on_entry_key_press(app: &SharedApp, key: gdk::keys::Key) -> glib::Propagation
 			}
 			glib::Propagation::Stop
 		}
-		gdk::keys::constants::Escape => {
+		gdk::Key::Escape => {
 			let mut borrowed = app.borrow_mut();
 			if borrowed.editing_active {
 				let draft = borrowed.editing_saved_draft.clone();
@@ -1856,7 +2034,7 @@ impl App {
 		//borrow_mut保持中にハンドラがborrowするとpanicがCフレームを貫通するので弾く
 		self.left_rebuilding.set(true);
 		let mut selected_row = None;
-		for child in self.left_list.children() {
+		for child in children_of(&self.left_list) {
 			self.left_list.remove(&child);
 		}
 		//ホーム（DM）ではグループメニューを出さない
@@ -1873,17 +2051,17 @@ impl App {
 				};
 				let row = gtk::ListBoxRow::new();
 				let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-				let icon = gtk::Image::from_pixbuf(Some(&self.icon_pixbuf(dm.user_id, 32)));
+				let icon = make_icon_image(&self.icon_pixbuf(dm.user_id, 32));
 				let label = gtk::Label::new(Some(&label_text));
 				label.set_ellipsize(pango::EllipsizeMode::End);
 				label.set_halign(gtk::Align::Start);
-				hbox.pack_start(&icon, false, false, 0);
-				hbox.pack_start(&label, true, true, 0);
+				pack_start(&hbox, &icon, false, false, 0);
+				pack_start(&hbox, &label, true, true, 0);
 				hbox.set_margin_start(8);
 				hbox.set_margin_end(8);
 				hbox.set_margin_top(4);
 				hbox.set_margin_bottom(4);
-				row.add(&hbox);
+				row.set_child(Some(&hbox));
 				unsafe {
 					row.set_data("room-id", dm.room_id);
 					row.set_data("title", self.display_name(dm.user_id));
@@ -1891,7 +2069,7 @@ impl App {
 				if self.current_room_id == Some(dm.room_id) {
 					selected_row = Some(row.clone());
 				}
-				self.left_list.add(&row);
+				self.left_list.append(&row);
 			}
 		} else {
 			let group_name = self
@@ -1915,7 +2093,7 @@ impl App {
 				label.set_margin_start(8);
 				label.set_margin_top(4);
 				label.set_margin_bottom(4);
-				row.add(&label);
+				row.set_child(Some(&label));
 				unsafe {
 					row.set_data("room-id", room.id);
 					row.set_data("title", room.name.clone());
@@ -1923,10 +2101,9 @@ impl App {
 				if self.current_room_id == Some(room.id) {
 					selected_row = Some(row.clone());
 				}
-				self.left_list.add(&row);
+				self.left_list.append(&row);
 			}
 		}
-		self.left_list.show_all();
 		//再構築で消えた選択状態を戻す。left_rebuildingが立っている間は
 		//row-selectedハンドラが弾くので、部屋を開き直すことはない
 		if let Some(row) = selected_row.as_ref() {
@@ -1936,31 +2113,31 @@ impl App {
 	}
 
 	fn rebuild_member_icons(&self) {
-		for child in self.member_icon_box.children() {
+		for child in children_of(&self.member_icon_box) {
 			self.member_icon_box.remove(&child);
 		}
 		//グループ部屋を開いているときだけ、部屋名の横にメンバーアイコンを並べる。
 		//DMとグループ未選択（部屋未選択）では出さない
 		if self.current_is_home || self.current_room_id.is_none() {
-			self.member_icon_scroll.hide();
+			self.member_icon_scroll.set_visible(false);
 			return;
 		}
 		if self.group_user_list_data.is_empty() {
 			if self.group_user_loading {
 				let label = gtk::Label::new(Some("メンバー読み込み中…"));
 				label.set_valign(gtk::Align::Center);
-				self.member_icon_box.pack_start(&label, false, false, 0);
+				pack_start(&self.member_icon_box, &label, false, false, 0);
 			}
 		} else {
 			//参加順のまま並べる。オフラインはアイコンを薄くし、
 			//右下の状態ドットとツールチップでも分かるようにする
 			for user in &self.group_user_list_data {
 				let overlay = gtk::Overlay::new();
-				let icon = gtk::Image::from_pixbuf(Some(&self.icon_pixbuf(user.user_id, 28)));
+				let icon = make_icon_image(&self.icon_pixbuf(user.user_id, 28));
 				if user.is_online == false {
 					icon.set_opacity(0.35);
 				}
-				overlay.add(&icon);
+				overlay.set_child(Some(&icon));
 				let status_dot = gtk::Label::new(None);
 				status_dot.set_markup(if user.is_online {
 					"<span foreground=\"#2EAD33\" size=\"8000\">●</span>"
@@ -1970,8 +2147,7 @@ impl App {
 				status_dot.set_halign(gtk::Align::End);
 				status_dot.set_valign(gtk::Align::End);
 				overlay.add_overlay(&status_dot);
-				overlay.set_overlay_pass_through(&status_dot, true);
-				let tooltip = format!(
+							let tooltip = format!(
 					"{}（{}）",
 					self.display_name(user.user_id),
 					if user.is_online {
@@ -1982,15 +2158,14 @@ impl App {
 				);
 				icon.set_tooltip_text(Some(&tooltip));
 				overlay.set_tooltip_text(Some(&tooltip));
-				self.member_icon_box.pack_start(&overlay, false, false, 0);
+				pack_start(&self.member_icon_box, &overlay, false, false, 0);
 			}
 		}
-		self.member_icon_scroll.show();
-		self.member_icon_box.show_all();
+		self.member_icon_scroll.set_visible(true);
 	}
 
 	fn rebuild_group_bar(&self, app: &SharedApp) {
-		for child in self.group_bar.children() {
+		for child in children_of(&self.group_bar) {
 			self.group_bar.remove(&child);
 		}
 		let home_button = gtk::Button::with_label("⌂");
@@ -2007,7 +2182,7 @@ impl App {
 			let app_home = app_home.clone();
 			glib::idle_add_local_once(move || select_home(&app_home));
 		});
-		self.group_bar.pack_start(&home_button, false, false, 0);
+		pack_start(&self.group_bar, &home_button, false, false, 0);
 		for group in &self.group_list_data {
 			let initial = group.name.chars().next().unwrap_or('?').to_string();
 			let button = gtk::Button::with_label(&initial);
@@ -2032,7 +2207,7 @@ impl App {
 				let app_group = app_group.clone();
 				glib::idle_add_local_once(move || select_group(&app_group, group_id));
 			});
-			self.group_bar.pack_start(&button, false, false, 0);
+			pack_start(&self.group_bar, &button, false, false, 0);
 		}
 		let plus_button = gtk::Button::with_label("+");
 		plus_button.set_widget_name("group-icon");
@@ -2041,8 +2216,7 @@ impl App {
 		plus_button.connect_clicked(move |button| {
 			show_create_menu(&app_plus, button);
 		});
-		self.group_bar.pack_start(&plus_button, false, false, 0);
-		self.group_bar.show_all();
+		pack_start(&self.group_bar, &plus_button, false, false, 0);
 	}
 }
 
@@ -2088,132 +2262,149 @@ fn select_group(app: &SharedApp, group_id: i64) {
 }
 
 fn show_create_menu(app: &SharedApp, button: &gtk::Button) {
-	let menu = gtk::Menu::new();
-	let create_item = gtk::MenuItem::with_label("グループを作成");
-	let join_item = gtk::MenuItem::with_label("グループに参加申請");
 	let app_create = app.clone();
-	create_item.connect_activate(move |_| {
-		let name = {
-			let borrowed = app_create.borrow();
-			prompt_text(&borrowed, "グループを作成", "グループ名")
-		};
-		if let Some(name) = name {
-			spawn_job(&app_create, move |config, auth| {
-				Job::GroupCreate(chat_api(
-					config,
-					auth,
-					"POST",
-					"/api/group",
-					Some(net::dict_of(vec![("NAME", Value::String(name))])),
-				))
-			});
-		}
-	});
 	let app_join = app.clone();
-	join_item.connect_activate(move |_| {
-		let id_text = {
-			let borrowed = app_join.borrow();
-			prompt_text(&borrowed, "グループに参加申請", "グループID")
-		};
-		if let Some(id_text) = id_text {
-			if let Ok(group_id) = id_text.trim().parse::<i64>() {
-				spawn_job(&app_join, move |config, auth| {
-					Job::Join(chat_api(
-						config,
-						auth,
-						"POST",
-						&format!("/api/group/{}/join", group_id),
-						None,
-					))
-				});
-			}
-		}
-	});
-	menu.append(&create_item);
-	menu.append(&join_item);
-	menu.show_all();
-	menu.popup_at_widget(button, gdk::Gravity::NorthWest, gdk::Gravity::SouthWest, None);
+	show_popover_menu(
+		button,
+		None,
+		vec![
+			(
+				"グループを作成",
+				true,
+				Box::new(move || {
+					let name = {
+						let borrowed = app_create.borrow();
+						prompt_text(&borrowed, "グループを作成", "グループ名")
+					};
+					if let Some(name) = name {
+						spawn_job(&app_create, move |config, auth| {
+							Job::GroupCreate(chat_api(
+								config,
+								auth,
+								"POST",
+								"/api/group",
+								Some(net::dict_of(vec![("NAME", Value::String(name))])),
+							))
+						});
+					}
+				}) as Box<dyn Fn()>,
+			),
+			(
+				"グループに参加申請",
+				true,
+				Box::new(move || {
+					let id_text = {
+						let borrowed = app_join.borrow();
+						prompt_text(&borrowed, "グループに参加申請", "グループID")
+					};
+					if let Some(id_text) = id_text {
+						if let Ok(group_id) = id_text.trim().parse::<i64>() {
+							spawn_job(&app_join, move |config, auth| {
+								Job::Join(chat_api(
+									config,
+									auth,
+									"POST",
+									&format!("/api/group/{}/join", group_id),
+									None,
+								))
+							});
+						}
+					}
+				}) as Box<dyn Fn()>,
+			),
+		],
+	);
 }
 
 fn show_left_header_menu(app: &SharedApp, button: &gtk::Button) {
-	let menu = gtk::Menu::new();
-	let copy_id_item = gtk::MenuItem::with_label("グループIDをコピー");
-	let room_item = gtk::MenuItem::with_label("部屋を作成");
-	let request_item = gtk::MenuItem::with_label("承認待ち一覧 (オーナー)");
-	copy_id_item.set_sensitive(app.borrow().current_is_home == false);
+	let is_home = app.borrow().current_is_home;
 	let app_copy_id = app.clone();
-	copy_id_item.connect_activate(move |item| {
-		let (is_home, group_id) = {
-			let borrowed = app_copy_id.borrow();
-			(borrowed.current_is_home, borrowed.current_group_id)
-		};
-		if is_home {
-			return;
-		}
-		if let Some(clipboard) = gtk::Clipboard::default(&item.display()) {
-			clipboard.set_text(&group_id.to_string());
-		}
-	});
+	let button_clone = button.clone();
 	let app_room = app.clone();
-	room_item.connect_activate(move |_| {
-		let (is_home, group_id) = {
-			let borrowed = app_room.borrow();
-			(borrowed.current_is_home, borrowed.current_group_id)
-		};
-		if is_home {
-			let borrowed = app_room.borrow();
-			show_error(&borrowed, "グループを選択してから作成してください");
-			return;
-		}
-		let name = {
-			let borrowed = app_room.borrow();
-			prompt_text(&borrowed, "部屋を作成", "部屋名")
-		};
-		if let Some(name) = name {
-			spawn_job(&app_room, move |config, auth| {
-				Job::RoomCreate(
-					group_id,
-					chat_api(
-						config,
-						auth,
-						"POST",
-						&format!("/api/group/{}/room", group_id),
-						Some(net::dict_of(vec![("NAME", Value::String(name))])),
-					),
-				)
-			});
-		}
-	});
 	let app_request = app.clone();
-	request_item.connect_activate(move |_| {
-		let (is_home, group_id) = {
-			let borrowed = app_request.borrow();
-			(borrowed.current_is_home, borrowed.current_group_id)
-		};
-		if is_home {
-			return;
-		}
-		spawn_job(&app_request, move |config, auth| {
-			Job::JoinRequestList(
-				group_id,
-				chat_api(
-					config,
-					auth,
-					"GET",
-					&format!("/api/group/{}/join", group_id),
-					None,
-				),
-			)
-		});
-	});
-	menu.append(&copy_id_item);
-	menu.append(&room_item);
-	menu.append(&request_item);
-	menu.show_all();
-	//MenuButtonのclicked内でset_popupすると、ポップアップの
-	//トグル処理が先に終わっていてメニューが開かないため、
-	//通常ボタンからpopup_at_widgetで出す
-	menu.popup_at_widget(button, gdk::Gravity::NorthWest, gdk::Gravity::SouthWest, None);
+	show_popover_menu(
+		button,
+		None,
+		vec![
+			(
+				"グループIDをコピー",
+				is_home == false,
+				Box::new(move || {
+					let (is_home, group_id) = {
+						let borrowed = app_copy_id.borrow();
+						(borrowed.current_is_home, borrowed.current_group_id)
+					};
+					if is_home {
+						return;
+					}
+					button_clone
+						.clipboard()
+						.set_text(&group_id.to_string());
+				}) as Box<dyn Fn()>,
+			),
+			(
+				"部屋を作成",
+				true,
+				Box::new(move || {
+					let (is_home, group_id) = {
+						let borrowed = app_room.borrow();
+						(borrowed.current_is_home, borrowed.current_group_id)
+					};
+					if is_home {
+						let borrowed = app_room.borrow();
+						show_error(&borrowed, "グループを選択してから作成してください");
+						return;
+					}
+					let name = {
+						let borrowed = app_room.borrow();
+						prompt_text(&borrowed, "部屋を作成", "部屋名")
+					};
+					if let Some(name) = name {
+						spawn_job(&app_room, move |config, auth| {
+							Job::RoomCreate(
+								group_id,
+								chat_api(
+									config,
+									auth,
+									"POST",
+									&format!("/api/group/{}/room", group_id),
+									Some(net::dict_of(vec![(
+										"NAME",
+										Value::String(name),
+									)])),
+								),
+							)
+						});
+					}
+				}) as Box<dyn Fn()>,
+			),
+			(
+				"承認待ち一覧 (オーナー)",
+				true,
+				Box::new(move || {
+					let (is_home, group_id) = {
+						let borrowed = app_request.borrow();
+						(borrowed.current_is_home, borrowed.current_group_id)
+					};
+					if is_home {
+						return;
+					}
+					spawn_job(&app_request, move |config, auth| {
+						Job::JoinRequestList(
+							group_id,
+							chat_api(
+								config,
+								auth,
+								"GET",
+								&format!("/api/group/{}/join", group_id),
+								None,
+							),
+						)
+					});
+				}) as Box<dyn Fn()>,
+			),
+		],
+	);
 }
 
 //---------- ジョブ結果処理 ----------
@@ -2644,31 +2835,30 @@ fn show_join_request_dialog(app: &SharedApp, group_id: i64, root: &Value) {
 						))
 					});
 				});
-				hbox.pack_start(&label, true, true, 0);
-				hbox.pack_start(&accept_button, false, false, 0);
-				hbox.pack_start(&reject_button, false, false, 0);
-				row.add(&hbox);
-				list.add(&row);
+				pack_start(&hbox, &label, true, true, 0);
+				pack_start(&hbox, &accept_button, false, false, 0);
+				pack_start(&hbox, &reject_button, false, false, 0);
+				row.set_child(Some(&hbox));
+				list.append(&row);
 			}
 		}
 	}
 	if has_any == false {
-		content.add(&gtk::Label::new(Some("承認待ちはありません")));
+		content.append(&gtk::Label::new(Some("承認待ちはありません")));
 	} else {
-		content.add(&list);
+		content.append(&list);
 	}
-	dialog.show_all();
 	let modal_depth = app.borrow().modal_depth.clone();
 	modal_depth.set(modal_depth.get() + 1);
-	dialog.run();
+	run_dialog(&dialog);
 	modal_depth.set(modal_depth.get() - 1);
-	dialog.close();
+	dialog.destroy();
 }
 
 //---------- 設定ウィンドウ ----------
 fn show_settings(app: &SharedApp) {
-	let window = gtk::Window::new(gtk::WindowType::Toplevel);
-	window.set_title("設定");
+	let window = gtk::Window::new();
+	window.set_title(Some("設定"));
 	window.set_default_size(480, 360);
 	window.set_transient_for(Some(&app.borrow().window));
 	let notebook = gtk::Notebook::new();
@@ -2682,57 +2872,14 @@ fn show_settings(app: &SharedApp) {
 			"接続" => "接続先は環境変数 RUMICHAT_* で変更できます",
 			_ => "未実装です",
 		}));
-		page.add(&label);
+		page.append(&label);
 		notebook.append_page(&page, Some(&gtk::Label::new(Some(category))));
 	}
-	window.add(&notebook);
-	window.show_all();
+	window.set_child(Some(&notebook));
+	window.present();
 }
 
 //---------- 起動・UI構築 ----------
-fn load_app_icon() -> Option<gdk_pixbuf::Pixbuf> {
-	let mut path_list: Vec<std::path::PathBuf> = Vec::new();
-	if let Some(path) = std::env::var_os("RUMICHAT_ICON_PATH") {
-		if path.is_empty() == false {
-			path_list.push(std::path::PathBuf::from(path));
-		}
-	}
-	if let Ok(exe) = std::env::current_exe() {
-		if let Some(dir) = exe.parent() {
-			path_list.push(dir.join("icon.png"));
-			//macOSの.app形式(Contents/MacOS/rumichat + Contents/Resources/icon.png)
-			path_list.push(dir.join("..").join("Resources").join("icon.png"));
-			//Linuxへ/usr/bin + /usr/share/rumichat/icon.pngで入れた場合
-			path_list.push(
-				dir.join("..")
-					.join("share")
-					.join("rumichat")
-					.join("icon.png"),
-			);
-		}
-	}
-	path_list.push(std::path::PathBuf::from("icon.png"));
-	#[cfg(not(windows))]
-	if let Ok(home) = std::env::var("HOME") {
-		path_list.push(
-			std::path::PathBuf::from(home)
-				.join(".local")
-				.join("share")
-				.join("icons")
-				.join("hicolor")
-				.join("256x256")
-				.join("apps")
-				.join("rumichat.png"),
-		);
-	}
-	for path in path_list {
-		if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file(&path) {
-			return Some(pixbuf);
-		}
-	}
-	None
-}
-
 fn startup_dialog(message: &str, retry_label: Option<&str>) -> bool {
 	let mut button_list: Vec<(&str, gtk::ResponseType)> = Vec::new();
 	if let Some(label) = retry_label {
@@ -2749,8 +2896,8 @@ fn startup_dialog(message: &str, retry_label: Option<&str>) -> bool {
 	for (label, response) in button_list {
 		dialog.add_button(label, response);
 	}
-	let response = dialog.run();
-	dialog.close();
+	let response = run_dialog(&dialog);
+	dialog.destroy();
 	response == gtk::ResponseType::Accept
 }
 
@@ -2777,7 +2924,8 @@ fn restart_self() -> ! {
 	}
 }
 
-//成果物に同梱したGTK実行時データ(スキーマ・pixbufローダー・IMモジュール・
+//成果物に同梱したGTK実行時データ(スキーマ・pixbufローダー・
+//プラットフォームIMはGTK4ではlibgtk本体組み込みのため同梱不要。
 //アイコン)を、ビルド環境のprefix(MSYS2/Homebrew)が無い実行環境でも
 //使えるよう、gtk::initの前に環境変数で向き先を教える。
 //既に環境変数が設定されている場合はそちらを優先する
@@ -2808,28 +2956,7 @@ fn setup_bundled_runtime(config: &Config) {
 		"GSETTINGS_SCHEMA_DIR",
 		&root.join("share").join("glib-2.0").join("schemas"),
 	);
-	set_if_unset("GTK_PATH", &root.join("lib").join("gtk-3.0"));
-	//macOSでは同梱のquartz IMモジュールでOS標準IMEへ橋渡しする。
-	//ロケール判定任せだと選ばれない環境があり得るため、
-	//未設定なら明示する (利用者が設定済みならそちらを優先)
-	#[cfg(target_os = "macos")]
-	if std::env::var_os("GTK_IM_MODULE").is_none()
-		&& root
-			.join("lib")
-			.join("gtk-3.0")
-			.join("3.0.0")
-			.join("immodules")
-			.join("im-quartz.so")
-			.is_file()
-		&& root
-			.join("lib")
-			.join("gtk-3.0")
-			.join("3.0.0")
-			.join("immodules.cache")
-			.is_file()
-	{
-		std::env::set_var("GTK_IM_MODULE", "quartz");
-	}
+	set_if_unset("GTK_PATH", &root.join("lib").join("gtk-4.0"));
 	set_if_unset(
 		"GIO_EXTRA_MODULES",
 		&root.join("lib").join("gio").join("modules"),
@@ -2846,7 +2973,7 @@ fn setup_bundled_runtime(config: &Config) {
 		};
 		std::env::set_var("XDG_DATA_DIRS", value);
 	}
-	//loaders.cache / immodules.cacheはモジュールの絶対パスを持つため、
+	//loaders.cacheはモジュールの絶対パスを持つため、
 	//同梱テンプレートの@EXE_DIR@を実際の配置先へ置き換えて使う
 	let cache_list = [
 		(
@@ -2856,14 +2983,6 @@ fn setup_bundled_runtime(config: &Config) {
 				.join("loaders.cache"),
 			config.config_dir.join("gdk-pixbuf-loaders.cache"),
 			"GDK_PIXBUF_MODULE_FILE",
-		),
-		(
-			root.join("lib")
-				.join("gtk-3.0")
-				.join("3.0.0")
-				.join("immodules.cache"),
-			config.config_dir.join("gtk-immodules.cache"),
-			"GTK_IM_MODULE_FILE",
 		),
 	];
 	for (template, generated, env_name) in cache_list {
@@ -2919,23 +3038,21 @@ fn main() {
 				gtk::ButtonsType::Ok,
 				"TPMがないので機密情報が平文で保存されます",
 			);
-			dialog.run();
-			dialog.close();
+			run_dialog(&dialog);
+			dialog.destroy();
 			let _ = std::fs::write(&marker, b"");
 		}
 	}
 	let token_path = config.config_dir.join("TOKEN");
 	if token_path.exists() == false {
 		//RuAuth
-		let wait_window = gtk::Window::new(gtk::WindowType::Toplevel);
-		wait_window.set_title("認証");
-		wait_window.add(&gtk::Label::new(Some(
+		let wait_window = gtk::Window::new();
+		wait_window.set_title(Some("認証"));
+		wait_window.set_child(Some(&gtk::Label::new(Some(
 			"ブラウザで認証を承認してください…",
-		)));
-		wait_window.show_all();
-		while gtk::events_pending() {
-			gtk::main_iteration();
-		}
+		))));
+		wait_window.present();
+		pump_main_context();
 		match net::ruauth(&config) {
 			Ok((seed, fingerprint)) => {
 				if net::token_save(&config, &seed) == false {
@@ -2946,7 +3063,7 @@ fn main() {
 				restart_self();
 			}
 			Err(detail) => {
-				wait_window.close();
+				wait_window.destroy();
 				if startup_dialog(
 					&format!("エラーが発生しました。\n▼詳細\n{}", detail),
 					Some("再試行"),
@@ -2981,18 +3098,16 @@ fn main() {
 	let auth = Auth { seed, fingerprint };
 
 	//待機表示しつつ認証確認とストリーミング接続
-	let wait_window = gtk::Window::new(gtk::WindowType::Toplevel);
-	wait_window.set_title("チャットクライアント");
-	wait_window.add(&gtk::Label::new(Some("接続しています…")));
-	wait_window.show_all();
-	while gtk::events_pending() {
-		gtk::main_iteration();
-	}
+	let wait_window = gtk::Window::new();
+	wait_window.set_title(Some("チャットクライアント"));
+	wait_window.set_child(Some(&gtk::Label::new(Some("接続しています…"))));
+	wait_window.present();
+	pump_main_context();
 	let self_root = match net::signed_api(&auth, &config.account_url, "GET", "/api/session/self", None)
 	{
 		Ok(root) => root,
 		Err(detail) => {
-			wait_window.close();
+			wait_window.destroy();
 			if startup_dialog(
 				&format!(
 					"アカウントの認証確認に失敗しました。TOKENが無効な可能性があります\n▼詳細\n{}",
@@ -3015,7 +3130,7 @@ fn main() {
 	let first_stream = match net::stream_first_connect(&config, &auth) {
 		Ok(stream) => stream,
 		Err(detail) => {
-			wait_window.close();
+			wait_window.destroy();
 			if startup_dialog(
 				&format!("エラーが発生しました。\n▼詳細\n{}", detail),
 				Some("再試行"),
@@ -3025,7 +3140,7 @@ fn main() {
 			return;
 		}
 	};
-	wait_window.close();
+	wait_window.destroy();
 
 	build_ui_and_run(config, auth, self_user_id, self_display_name, first_stream);
 }
@@ -3039,8 +3154,8 @@ fn build_ui_and_run(
 ) {
 	//CSS
 	let css = gtk::CssProvider::new();
-	let _ = css.load_from_data(
-		b"* { font-family: \"UDEV Gothic\", monospace; }\n\
+	css.load_from_data(
+		"* { font-family: \"UDEV Gothic\", monospace; }\n\
 		#group-icon { border-radius: 999px; border: 2px solid transparent; background: #ADD8E6; color: #000; font-weight: bold; }\n\
 		#group-icon-selected { border-radius: 999px; border: 2px solid #333; background: #ADD8E6; color: #000; font-weight: bold; }\n\
 		#group-bar { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
@@ -3050,41 +3165,42 @@ fn build_ui_and_run(
 		#left-list row:selected label { color: #000; font-weight: bold; }\n\
 		#message-row-editing { background: #FFF8DC; }\n",
 	);
-	if let Some(screen) = gdk::Screen::default() {
-		gtk::StyleContext::add_provider_for_screen(
-			&screen,
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
 			&css,
 			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
 		);
 	}
 
-	let window = gtk::Window::new(gtk::WindowType::Toplevel);
-	window.set_title("チャットクライアント");
+	let window = gtk::Window::new();
+	window.set_title(Some("チャットクライアント"));
 	window.set_default_size(1100, 700);
-	if let Some(icon) = load_app_icon() {
-		window.set_icon(Some(&icon));
-	}
-	window.connect_delete_event(|_, _| {
-		gtk::main_quit();
+	//GTK4にはウィンドウアイコンのAPIが無いため、アイコン名だけ伝える
+	gtk::Window::set_default_icon_name("rumichat");
+	let main_loop = glib::MainLoop::new(None, false);
+	let loop_clone = main_loop.clone();
+	window.connect_close_request(move |_| {
+		loop_clone.quit();
 		glib::Propagation::Proceed
 	});
 
 	let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
-	window.add(&vbox);
+	window.set_child(Some(&vbox));
 
 	//上バー
 	let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
 	top_bar.set_widget_name("group-bar");
-	let bar_scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+	let bar_scroll = gtk::ScrolledWindow::new();
 	bar_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	let group_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 	group_bar.set_margin_start(8);
 	group_bar.set_margin_end(8);
 	group_bar.set_margin_top(6);
 	group_bar.set_margin_bottom(6);
-	bar_scroll.add(&group_bar);
-	top_bar.pack_start(&bar_scroll, true, true, 0);
-	top_bar.pack_start(
+	bar_scroll.set_child(Some(&group_bar));
+	pack_start(&top_bar, &bar_scroll, true, true, 0);
+	pack_start(&top_bar, 
 		&gtk::Separator::new(gtk::Orientation::Vertical),
 		false,
 		false,
@@ -3094,17 +3210,17 @@ fn build_ui_and_run(
 	let self_icon = gtk::Image::new();
 	let self_name = gtk::Label::new(Some(&self_display_name));
 	let settings_button = gtk::Button::with_label("⚙");
-	self_box.pack_start(&self_icon, false, false, 0);
-	self_box.pack_start(&self_name, false, false, 0);
-	self_box.pack_start(&settings_button, false, false, 0);
+	pack_start(&self_box, &self_icon, false, false, 0);
+	pack_start(&self_box, &self_name, false, false, 0);
+	pack_start(&self_box, &settings_button, false, false, 0);
 	self_box.set_margin_end(8);
-	top_bar.pack_start(&self_box, false, false, 0);
-	vbox.pack_start(&top_bar, false, false, 0);
+	pack_start(&top_bar, &self_box, false, false, 0);
+	pack_start(&vbox, &top_bar, false, false, 0);
 
 	//下:左一覧+右ペイン
 	let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
 	paned.set_position(280);
-	vbox.pack_start(&paned, true, true, 0);
+	pack_start(&vbox, &paned, true, true, 0);
 
 	let left_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
 	let left_header_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -3115,16 +3231,18 @@ fn build_ui_and_run(
 	left_header.set_margin_start(8);
 	let left_menu_button = gtk::Button::with_label("☰");
 	left_menu_button.set_tooltip_text(Some("グループメニュー"));
-	left_header_box.pack_start(&left_header, true, true, 0);
-	left_header_box.pack_start(&left_menu_button, false, false, 0);
-	left_box.pack_start(&left_header_box, false, false, 0);
-	let left_scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+	pack_start(&left_header_box, &left_header, true, true, 0);
+	pack_start(&left_header_box, &left_menu_button, false, false, 0);
+	pack_start(&left_box, &left_header_box, false, false, 0);
+	let left_scroll = gtk::ScrolledWindow::new();
 	left_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 	let left_list = gtk::ListBox::new();
 	left_list.set_widget_name("left-list");
-	left_scroll.add(&left_list);
-	left_box.pack_start(&left_scroll, true, true, 0);
-	paned.pack1(&left_box, false, false);
+	left_scroll.set_child(Some(&left_list));
+	pack_start(&left_box, &left_scroll, true, true, 0);
+	paned.set_start_child(Some(&left_box));
+	paned.set_resize_start_child(false);
+	paned.set_shrink_start_child(false);
 
 	let right_stack = gtk::Stack::new();
 	//ホームペイン(DMを開く)
@@ -3134,18 +3252,18 @@ fn build_ui_and_run(
 	let home_dm_hbox = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	let home_dm_entry = gtk::Entry::new();
 	let home_dm_button = gtk::Button::with_label("DMを開く");
-	home_dm_hbox.pack_start(&home_dm_entry, true, true, 0);
-	home_dm_hbox.pack_start(&home_dm_button, false, false, 0);
+	pack_start(&home_dm_hbox, &home_dm_entry, true, true, 0);
+	pack_start(&home_dm_hbox, &home_dm_button, false, false, 0);
 	home_dm_hbox.set_margin_start(24);
 	home_dm_hbox.set_margin_end(24);
-	home_pane.pack_start(&home_dm_label, false, false, 0);
-	home_pane.pack_start(&home_dm_hint, false, false, 0);
-	home_pane.pack_start(&home_dm_hbox, false, false, 0);
+	pack_start(&home_pane, &home_dm_label, false, false, 0);
+	pack_start(&home_pane, &home_dm_hint, false, false, 0);
+	pack_start(&home_pane, &home_dm_hbox, false, false, 0);
 	home_pane.set_valign(gtk::Align::Center);
-	right_stack.add_named(&home_pane, "home");
+	right_stack.add_named(&home_pane, Some("home"));
 	//空ペイン
 	let empty_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
-	right_stack.add_named(&empty_pane, "empty");
+	right_stack.add_named(&empty_pane, Some("empty"));
 	//チャットペイン
 	let chat_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
 	let chat_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -3158,32 +3276,32 @@ fn build_ui_and_run(
 	chat_title.set_margin_start(14);
 	chat_title.set_margin_top(6);
 	chat_title.set_margin_bottom(6);
-	chat_header.pack_start(&chat_title, false, false, 0);
+	pack_start(&chat_header, &chat_title, false, false, 0);
 	//グループ部屋のときだけ部屋名の横にメンバーアイコンを並べる。
 	//人数が多いときは横スクロールで見る
 	let member_icon_scroll =
-		gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+		gtk::ScrolledWindow::new();
 	member_icon_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	member_icon_scroll.set_valign(gtk::Align::Center);
 	let member_icon_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	member_icon_box.set_margin_top(4);
 	member_icon_box.set_margin_bottom(4);
 	member_icon_box.set_margin_end(8);
-	member_icon_scroll.add(&member_icon_box);
-	chat_header.pack_start(&member_icon_scroll, true, true, 0);
-	chat_pane.pack_start(&chat_header, false, false, 0);
-	chat_pane.pack_start(
+	member_icon_scroll.set_child(Some(&member_icon_box));
+	pack_start(&chat_header, &member_icon_scroll, true, true, 0);
+	pack_start(&chat_pane, &chat_header, false, false, 0);
+	pack_start(&chat_pane, 
 		&gtk::Separator::new(gtk::Orientation::Horizontal),
 		false,
 		false,
 		0,
 	);
-	let msg_scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+	let msg_scroll = gtk::ScrolledWindow::new();
 	msg_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 	let msg_list = gtk::ListBox::new();
 	msg_list.set_selection_mode(gtk::SelectionMode::None);
-	msg_scroll.add(&msg_list);
-	chat_pane.pack_start(&msg_scroll, true, true, 0);
+	msg_scroll.set_child(Some(&msg_list));
+	pack_start(&chat_pane, &msg_scroll, true, true, 0);
 	let entry_hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 	entry_hbox.set_margin_start(8);
 	entry_hbox.set_margin_end(8);
@@ -3192,13 +3310,15 @@ fn build_ui_and_run(
 	let plus_button = gtk::Button::with_label("+");
 	let entry = gtk::Entry::new();
 	let send_button = gtk::Button::with_label("送信");
-	entry_hbox.pack_start(&plus_button, false, false, 0);
-	entry_hbox.pack_start(&entry, true, true, 0);
-	entry_hbox.pack_start(&send_button, false, false, 0);
-	chat_pane.pack_start(&entry_hbox, false, false, 0);
-	right_stack.add_named(&chat_pane, "chat");
+	pack_start(&entry_hbox, &plus_button, false, false, 0);
+	pack_start(&entry_hbox, &entry, true, true, 0);
+	pack_start(&entry_hbox, &send_button, false, false, 0);
+	pack_start(&chat_pane, &entry_hbox, false, false, 0);
+	right_stack.add_named(&chat_pane, Some("chat"));
 	right_stack.set_visible_child_name("home");
-	paned.pack2(&right_stack, true, false);
+	paned.set_end_child(Some(&right_stack));
+	paned.set_resize_end_child(true);
+	paned.set_shrink_end_child(false);
 
 	let (job_sender, job_receiver) = channel::<Job>();
 	let (stream_sender, stream_receiver) = channel::<StreamMessage>();
@@ -3269,28 +3389,37 @@ fn build_ui_and_run(
 	//トリプルクリックの行選択はbutton-pressの時点で決まるので、ここで消すと
 	//選択できなくなる。クリック先判定はmake_label_selectable側の記録を使う)
 	let app_clear_selection = app.clone();
-	window.connect_button_press_event(move |_, event| {
-		if let Ok(borrowed) = app_clear_selection.try_borrow() {
-			let (root_x, root_y) = event.root_coords().unwrap_or((0.0, 0.0));
-			let press = (event.time(), root_x as i32, root_y as i32);
-			if borrowed.selection_label_press.get() != press {
-				for row in &borrowed.rows {
-					for label in [&row.separator, &row.head, &row.body] {
-						clear_label_selection(label);
+	let press_controller = gtk::EventControllerLegacy::new();
+	press_controller.connect_event(move |_, event| {
+		if event.event_type() == gdk::EventType::ButtonPress {
+			if let Ok(borrowed) = app_clear_selection.try_borrow() {
+				let (x, y) = event.position().unwrap_or((0.0, 0.0));
+				let press = (event.time(), x as i32, y as i32);
+				if borrowed.selection_label_press.get() != press {
+					for row in &borrowed.rows {
+						for label in [&row.separator, &row.head, &row.body] {
+							clear_label_selection(label);
+						}
 					}
 				}
 			}
 		}
 		glib::Propagation::Proceed
 	});
+	window.add_controller(press_controller);
 	let app_send = app.clone();
 	send_button.connect_clicked(move |_| on_send(&app_send));
 	let app_entry = app.clone();
 	entry.connect_activate(move |_| on_send(&app_entry));
 	let app_key = app.clone();
-	entry.connect_key_press_event(move |_, event| {
-		on_entry_key_press(&app_key, event.keyval())
+	let key_controller = gtk::EventControllerKey::new();
+	//Entry自身のキー処理より先に拾う(上矢印編集・Escキャンセル用)。
+	//IMEの変換中キーはIMコンテキストが先に処理するため、ここへは来ない
+	key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+	key_controller.connect_key_pressed(move |_, key, _, _| {
+		on_entry_key_press(&app_key, key)
 	});
+	entry.add_controller(key_controller);
 	let app_plus = app.clone();
 	plus_button.connect_clicked(move |button| show_create_menu(&app_plus, button));
 	let app_left_menu = app.clone();
@@ -3332,11 +3461,11 @@ fn build_ui_and_run(
 	//過去履歴を上へ挿入したら、増えた高さの分だけスクロール位置をずらして
 	//見ている場所が飛ばないようにする
 	{
+		//size-allocateが無いため、vadjustmentのupper変化(changed)で拾う
 		let pending = app.borrow().pending_scroll_restore.clone();
-		let msg_scroll = msg_scroll.clone();
-		app.borrow().msg_list.connect_size_allocate(move |_, _| {
+		let adjustment = msg_scroll.vadjustment();
+		adjustment.connect_changed(move |adjustment| {
 			if let Some((old_upper, old_value)) = pending.take() {
-				let adjustment = msg_scroll.vadjustment();
 				adjustment.set_value(old_value + (adjustment.upper() - old_upper));
 			}
 		});
@@ -3390,7 +3519,7 @@ fn build_ui_and_run(
 	});
 
 	//ジョブ・ストリームのポーリング
-	//モーダル表示中はdialog.run()の入れ子ループでこのタイマーが発火する。
+	//モーダル表示中はrun_dialogの入れ子ループでこのタイマーが発火する。
 	//その間に処理するとborrow保持中のAppをborrow_mutして落ちるので、
 	//閉じるまで受信せず溜めておく
 	let app_poll = app.clone();
@@ -3445,11 +3574,10 @@ fn build_ui_and_run(
 	}
 	refresh_dm_list(&app);
 	refresh_group_list(&app);
-	window.show_all();
-	//show_allでホームでもメンバーアイコン列とグループメニューが出てしまうので、表示後に隠し直す
+	window.present();
 	app.borrow().rebuild_member_icons();
 	app.borrow().rebuild_left_list();
-	gtk::main();
+	main_loop.run();
 }
 
 fn open_dm_by_uid(app: &SharedApp) {
@@ -3482,6 +3610,19 @@ fn open_dm_by_uid(app: &SharedApp) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn default_icon_has_opaque_pixels() {
+		let pixbuf = make_default_icon(2, "相手ユーザー", 32);
+		assert_eq!(pixbuf.width(), 32);
+		assert_eq!(pixbuf.height(), 32);
+		let pixels = unsafe { pixbuf.pixels() };
+		//中心付近は円の内側で不透明なはず
+		let center = ((16 * 32 + 16) * 4) as usize;
+		assert_eq!(pixels[center + 3], 255, "center pixel: {:?}", &pixels[center..center + 4]);
+		//四隅は円の外で透明なはず
+		assert_eq!(pixels[3], 0);
+	}
 
 	#[test]
 	fn parse_create_at_iso_offset() {
