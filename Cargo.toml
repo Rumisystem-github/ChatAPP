@@ -5,12 +5,11 @@ edition = "2021"
 rust-version = "1.85"
 
 [dependencies]
-gtk = "=0.18.2"
-gdk = "=0.18.2"
-glib = "=0.18.5"
-pango = "=0.18.3"
-gdk-pixbuf = "=0.18.5"
-cairo-rs = "=0.18.5"
+#素のGTK4(libadwaitaは使わない)。glib/gio/gdk/pango/cairo/gdk-pixbufは
+#gtk4クレートの再エクスポートを使う(版数不一致を避けるため)
+#選択可能ラベル(set_selectable)はGTK 4.8で再追加された機能のためv4_8以上を要求する
+#0.11系はrust-version 1.92を要求するため、1.85で通る0.10系に固定する
+gtk = { package = "gtk4", version = "=0.10.3", features = ["v4_8"] }
 openssl = "=0.10.82"
 
 [profile.release]

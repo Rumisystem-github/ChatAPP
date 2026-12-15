@@ -1,28 +1,29 @@
-# るみチャットクライアント (Rust + GTK3)
+# るみチャットクライアント (Rust + GTK4)
 
 C版 `chat-client.c` のRust移植。クロスコンパイルを楽にするためのRust化。
 
 ## ビルド
 
-GTK3開発パッケージとOpenSSL開発パッケージが必要。
+GTK4開発パッケージ (4.8以降。選択可能ラベルに必要) とOpenSSL開発パッケージが必要。
+libadwaitaは使わず、素のGTK4で実装している。
 
 ```
 cargo build --release
 ./target/release/rumichat
 ```
 
-依存は gtk / gdk / glib / pango / gdk-pixbuf / cairo-rs (0.18系) と openssl のみ。
+依存は gtk4 (0.10系。glib / gio / gdk / pango / cairo / gdk-pixbufは再エクスポートを使う) と openssl のみ。
 rustc 1.85以降でビルドできる想定 (`rust-version = "1.85"`)。
 
 ### クロスコンパイルメモ
 
 - Rust自体は `rustup target add <target>` + `cargo build --target <target>` で
-  クロスコンパイルできるが、GTK3とOpenSSLはネイティブライブラリなので
-  ターゲット用のGTK3/OpenSSL開発ファイルとpkg-configの向き先
+  クロスコンパイルできるが、GTK4とOpenSSLはネイティブライブラリなので
+  ターゲット用のGTK4/OpenSSL開発ファイルとpkg-configの向き先
   (`PKG_CONFIG_PATH` / `PKG_CONFIG_SYSROOT_DIR` / `PKG_CONFIG_ALLOW_CROSS=1`) が要る
 - Windows向けはMSYS2のUCRT64環境でネイティブビルドするのが一番楽
-  (gtk3とopensslのパッケージを入れて `cargo build --release`)
-- macOS向けはHomebrewのgtk+3とopenssl@3を入れてネイティブビルド
+  (gtk4とopensslのパッケージを入れて `cargo build --release`)
+- macOS向けはHomebrewのgtk4とopenssl@3を入れてネイティブビルド
 
 ## 機能 (C版から移植済み)
 
@@ -58,7 +59,7 @@ rustc 1.85以降でビルドできる想定 (`rust-version = "1.85"`)。
 
 C版と同じ: `RUMICHAT_CONFIG_DIR` / `RUMICHAT_ACCOUNT_URL` / `RUMICHAT_CHAT_URL` /
 `RUMICHAT_STREAM_HOST` / `RUMICHAT_STREAM_PORT` / `RUMICHAT_STREAM_TLS` (0で平文) /
-`RUMICHAT_BROWSER_CMD` / `RUMICHAT_TPM_DEVICE` (noneでTPM無し) / `RUMICHAT_ICON_PATH`
+`RUMICHAT_BROWSER_CMD` / `RUMICHAT_TPM_DEVICE` (noneでTPM無し)
 
 ## 未移植・差分
 
