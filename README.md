@@ -50,7 +50,9 @@ rustc 1.85以降でビルドできる想定 (`rust-version = "1.85"`)。
   下矢印で戻る、Escキャンセル、決定で薄色ダミー表示、ダミー編集は本物到着後PATCH)
 - URLリンク化+パーセントエンコード/punycodeのデコード表示、コピー時は元URLへ復元、
   長文・長URLの折り返し (ウィンドウが膨らまない)
-- UDEV Gothic (アプリ全体、無ければmonospaceへフォールバック)
+- UDEV Gothic (アプリ全体。Regular/Boldを同梱し、配布物では `share/fonts`、
+  開発時はリポジトリ直下の `fonts` から起動時に登録する。
+  フォント自体はSIL OFL 1.1、`fonts/LICENSE-UDEVGothic.txt` 参照)
 - ユーザーアイコン・表示名 (アカウントBEから取得してキャッシュ、丸切り抜き、
   失敗時は色丸+頭文字)、右上の自分枠、アプリアイコン (`icon.png`)
 - 空・空白のみ送信ブロック、統一エラー表示
