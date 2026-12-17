@@ -3294,6 +3294,167 @@ fn restart_self() -> ! {
 	}
 }
 
+
+//同梱フォント(UDEV Gothic)の置き場所を探す。
+//配布物ではshare/fonts、開発時のcargo runではリポジトリ直下のfonts
+fn bundled_font_dir(
+	root_list: &[std::path::PathBuf],
+	exe_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+	let mut candidate_list: Vec<std::path::PathBuf> = root_list
+		.iter()
+		.map(|root| root.join("share").join("fonts"))
+		.collect();
+	candidate_list.push(exe_dir.join("..").join("..").join("fonts"));
+	candidate_list.push(exe_dir.join("fonts"));
+	candidate_list
+		.into_iter()
+		.find(|dir| dir.join("UDEVGothic-Regular.ttf").is_file())
+}
+
+fn xml_escape(text: &str) -> String {
+	text.replace('&', "&amp;")
+		.replace('<', "&lt;")
+		.replace('>', "&gt;")
+		.replace('"', "&quot;")
+}
+
+//同梱フォントをPango/fontconfigから見つけられるようにする。
+//macOSのPangoはCoreText経由のため、プロセス内登録が要る。
+//WindowsはGDIへの私的登録とfontconfigの両方へ教える。
+//Linuxはfontconfigへ同梱ディレクトリを足した設定を生成する
+//(システム側の設定はincludeでそのまま使う)
+fn setup_bundled_font(
+	config: &Config,
+	root: Option<&std::path::Path>,
+	font_dir: &std::path::Path,
+) {
+	#[cfg(target_os = "macos")]
+	register_font_macos(font_dir);
+	#[cfg(windows)]
+	register_font_windows(font_dir);
+	#[cfg(not(target_os = "macos"))]
+	{
+		if std::env::var_os("FONTCONFIG_FILE").is_some()
+			|| std::env::var_os("FONTCONFIG_PATH").is_some()
+		{
+			return;
+		}
+		let mut include_list: Vec<std::path::PathBuf> = Vec::new();
+		if let Some(root) = root {
+			include_list.push(root.join("etc").join("fonts").join("fonts.conf"));
+		}
+		include_list.push(std::path::PathBuf::from("/etc/fonts/fonts.conf"));
+		let mut text = String::from(
+			"<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n<fontconfig>\n",
+		);
+		text.push_str(&format!(
+			"\t<dir>{}</dir>\n",
+			xml_escape(&font_dir.display().to_string().replace('\\', "/"))
+		));
+		for include in include_list {
+			if include.is_file() {
+				text.push_str(&format!(
+					"\t<include ignore_missing=\"yes\">{}</include>\n",
+					xml_escape(&include.display().to_string().replace('\\', "/"))
+				));
+			}
+		}
+		let cache_dir = config.config_dir.join("fontconfig-cache");
+		let _ = std::fs::create_dir_all(&cache_dir);
+		text.push_str(&format!(
+			"\t<cachedir>{}</cachedir>\n</fontconfig>\n",
+			xml_escape(&cache_dir.display().to_string().replace('\\', "/"))
+		));
+		let generated = config.config_dir.join("fonts.conf");
+		if std::fs::write(&generated, text).is_ok() {
+			std::env::set_var("FONTCONFIG_FILE", &generated);
+		}
+	}
+	#[cfg(target_os = "macos")]
+	let _ = (config, root);
+}
+
+#[cfg(target_os = "macos")]
+fn register_font_macos(font_dir: &std::path::Path) {
+	#[link(name = "CoreFoundation", kind = "framework")]
+	#[link(name = "CoreText", kind = "framework")]
+	extern "C" {
+		fn CFURLCreateFromFileSystemRepresentation(
+			allocator: *const std::ffi::c_void,
+			buffer: *const u8,
+			buf_len: isize,
+			is_directory: u8,
+		) -> *mut std::ffi::c_void;
+		fn CFRelease(cf: *const std::ffi::c_void);
+		fn CTFontManagerRegisterFontsForURL(
+			font_url: *const std::ffi::c_void,
+			scope: u32,
+			error: *mut *mut std::ffi::c_void,
+		) -> u8;
+	}
+	//kCTFontManagerScopeProcess
+	const SCOPE_PROCESS: u32 = 1;
+	let entry_list = match std::fs::read_dir(font_dir) {
+		Ok(entry_list) => entry_list,
+		Err(_) => return,
+	};
+	for entry in entry_list.flatten() {
+		let path = entry.path();
+		if path.extension().map(|ext| ext == "ttf") == Some(true) {
+			let path_text = path.display().to_string();
+			unsafe {
+				let url = CFURLCreateFromFileSystemRepresentation(
+					std::ptr::null(),
+					path_text.as_ptr(),
+					path_text.len() as isize,
+					0,
+				);
+				if url.is_null() == false {
+					CTFontManagerRegisterFontsForURL(
+						url,
+						SCOPE_PROCESS,
+						std::ptr::null_mut(),
+					);
+					CFRelease(url);
+				}
+			}
+		}
+	}
+}
+
+#[cfg(windows)]
+fn register_font_windows(font_dir: &std::path::Path) {
+	#[link(name = "gdi32")]
+	extern "system" {
+		fn AddFontResourceExW(
+			name: *const u16,
+			flags: u32,
+			reserved: *mut std::ffi::c_void,
+		) -> i32;
+	}
+	//FR_PRIVATE: このプロセスだけに見える登録
+	const FR_PRIVATE: u32 = 0x10;
+	let entry_list = match std::fs::read_dir(font_dir) {
+		Ok(entry_list) => entry_list,
+		Err(_) => return,
+	};
+	for entry in entry_list.flatten() {
+		let path = entry.path();
+		if path.extension().map(|ext| ext == "ttf") == Some(true) {
+			use std::os::windows::ffi::OsStrExt;
+			let wide: Vec<u16> = path
+				.as_os_str()
+				.encode_wide()
+				.chain(std::iter::once(0))
+				.collect();
+			unsafe {
+				AddFontResourceExW(wide.as_ptr(), FR_PRIVATE, std::ptr::null_mut());
+			}
+		}
+	}
+}
+
 //成果物に同梱したGTK実行時データ(スキーマ・pixbufローダー・
 //プラットフォームIMはGTK4ではlibgtk本体組み込みのため同梱不要。
 //アイコン)を、ビルド環境のprefix(MSYS2/Homebrew)が無い実行環境でも
@@ -3310,13 +3471,23 @@ fn setup_bundled_runtime(config: &Config) {
 	};
 	//通常は実行ファイル横、macOSの.app形式ではContents/Resources配下
 	let root_list = [exe_dir.clone(), exe_dir.join("..").join("Resources")];
-	let root = match root_list
-		.iter()
-		.find(|root| root.join("share").join("glib-2.0").is_dir())
-	{
+	let root = match root_list.iter().find(|root| {
+		root.join("share").join("glib-2.0").is_dir()
+			|| root.join("share").join("fonts").is_dir()
+	}) {
 		Some(root) => root.clone(),
-		None => return,
+		None => {
+			//同梱データが無い開発時でも、リポジトリ直下の
+			//fontsだけは使えるようにする
+			if let Some(font_dir) = bundled_font_dir(&root_list, &exe_dir) {
+				setup_bundled_font(config, None, &font_dir);
+			}
+			return;
+		}
 	};
+	if let Some(font_dir) = bundled_font_dir(&root_list, &exe_dir) {
+		setup_bundled_font(config, Some(&root), &font_dir);
+	}
 	let set_if_unset = |name: &str, value: &std::path::Path| {
 		if std::env::var_os(name).is_none() && value.exists() {
 			std::env::set_var(name, value);

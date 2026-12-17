@@ -440,6 +440,11 @@ jobs:
           mkdir -p "dist/${dist}/share/ssl/certs"
           cp /etc/ssl/certs/ca-certificates.crt \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+          # UDEV Gothic(Regular/Bold)を同梱する。起動時に
+          # setup_bundled_fontがfontconfigへ向き先を教える
+          mkdir -p "dist/${dist}/share/fonts"
+          cp fonts/UDEVGothic-Regular.ttf fonts/UDEVGothic-Bold.ttf \
+            fonts/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
           # GTK4 / OpenSSLは実行環境のシステムライブラリを使う
           tar -I 'zstd -T0 -19' -cf "dist/${dist}.tar.zst" -C dist "${dist}"
           rm -rf "dist/${dist}"
@@ -707,6 +712,12 @@ jobs:
           mkdir -p "dist/${dist}/share/ssl/certs"
           cp -L "${arm_prefix}/etc/ca-certificates/cert.pem" \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+          # UDEV Gothic(Regular/Bold)を同梱する。shareごと
+          # Contents/Resourcesへ移り、起動時にCoreTextへ
+          # プロセス内登録される
+          mkdir -p "dist/${dist}/share/fonts"
+          cp fonts/UDEVGothic-Regular.ttf fonts/UDEVGothic-Bold.ttf \
+            fonts/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
 
           # ---- .appに組み立ててdmgにする ----
           # 本体はContents/MacOS、lib/share/icon.pngはContents/Resources。
@@ -840,6 +851,16 @@ jobs:
           mkdir -p "dist/${dist}/share/ssl/certs"
           cp "${prefix}/etc/ssl/certs/ca-bundle.crt" \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+          # UDEV Gothic(Regular/Bold)を同梱する。起動時に
+          # GDIへの私的登録とfontconfigへの向き先指示をする。
+          # fontconfig本体の設定も同梱し、生成設定からincludeする
+          mkdir -p "dist/${dist}/share/fonts"
+          cp fonts/UDEVGothic-Regular.ttf fonts/UDEVGothic-Bold.ttf \
+            fonts/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
+          if [ -d "${prefix}/etc/fonts" ]; then
+            mkdir -p "dist/${dist}/etc"
+            cp -rL "${prefix}/etc/fonts" "dist/${dist}/etc/"
+          fi
 
           # 依存DLLを再帰的に集める(/ucrt64/bin配下のものだけ)。
           # exe直下だけでなく、dlopenされるモジュールDLL(lib配下)の
