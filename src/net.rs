@@ -1113,7 +1113,8 @@ pub fn upload_file_list(
 				offset
 			);
 			//転送が長引くと署名のタイムスタンプがずれて401になる。
-			//その場合はサーバー側に届いていないので、チャンクを
+			//経路のNGINX等のボディ上限に当たると413になる。
+			//どちらもサーバー側に届いていないので、チャンクを
 			//半分にして同じ位置から再送する
 			let result = signed_api_raw(
 				auth,
@@ -1127,8 +1128,14 @@ pub fn upload_file_list(
 			let response = match result {
 				Ok(response) => response,
 				Err(detail) => {
-					if detail.starts_with("HTTP 401") && chunk_size > UPLOAD_CHUNK_MIN {
-						chunk_size = std::cmp::max(chunk_size / 2, UPLOAD_CHUNK_MIN);
+					let shrinkable = detail.starts_with("HTTP 401")
+						|| detail.starts_with("HTTP 413");
+					if shrinkable && want > UPLOAD_CHUNK_MIN {
+						//実際に送った量より確実に小さくする
+						chunk_size = std::cmp::max(
+							std::cmp::min(chunk_size / 2, want / 2),
+							UPLOAD_CHUNK_MIN,
+						);
 						continue;
 					}
 					return Err(detail);
@@ -1291,6 +1298,119 @@ mod tests {
 		);
 		assert_eq!(request_list[2].1.len(), 0);
 		assert_eq!(progress_list.borrow().last(), Some(&(11, 11)));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	//経路のボディ上限(413)に当たったらチャンクを縮めて再送する
+	#[test]
+	fn upload_shrinks_on_413() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let mut received: Vec<u8> = Vec::new();
+			let mut chunk_count = 0;
+			loop {
+				let (mut stream, _) = listener.accept().unwrap();
+				let mut raw = Vec::new();
+				let mut buf = [0u8; 65536];
+				let header_end;
+				loop {
+					let count = stream.read(&mut buf).unwrap();
+					raw.extend_from_slice(&buf[..count]);
+					if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+						header_end = pos + 4;
+						break;
+					}
+				}
+				let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+				let content_length: usize = header_text
+					.lines()
+					.find_map(|line| {
+						line.to_lowercase()
+							.strip_prefix("content-length:")
+							.map(|value| value.trim().parse().unwrap())
+					})
+					.unwrap_or(0);
+				while raw.len() < header_end + content_length {
+					let count = stream.read(&mut buf).unwrap();
+					if count == 0 {
+						break;
+					}
+					raw.extend_from_slice(&buf[..count]);
+				}
+				let path = header_text
+					.lines()
+					.next()
+					.unwrap()
+					.split_whitespace()
+					.nth(1)
+					.unwrap()
+					.to_string();
+				let body = raw[header_end..header_end + content_length].to_vec();
+				if path == "/api/file/upload" {
+					let response_body = rsdf::encode(&dict_of(vec![
+						("STATUS", Value::Bool(true)),
+						("UPLOAD_ID", Value::I64(43)),
+					]))
+					.unwrap();
+					let response = format!(
+						"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+						response_body.len()
+					);
+					stream.write_all(response.as_bytes()).unwrap();
+					stream.write_all(&response_body).unwrap();
+					continue;
+				}
+				//300000バイトを超えるチャンクは413で弾く(NGINXの上限の真似)
+				if body.len() > 300_000 {
+					let response = "HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+					stream.write_all(response.as_bytes()).unwrap();
+					continue;
+				}
+				chunk_count += 1;
+				received.extend_from_slice(&body);
+				let offset: i64 = path.split("OFFSET=").nth(1).unwrap().parse().unwrap();
+				let complete = offset + body.len() as i64 >= 1024 * 1024;
+				let response_body = rsdf::encode(&dict_of(vec![
+					("STATUS", Value::Bool(true)),
+					("RECEIVED", Value::I64(offset + body.len() as i64)),
+					("COMPLETE", Value::Bool(complete)),
+				]))
+				.unwrap();
+				let response = format!(
+					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					response_body.len()
+				);
+				stream.write_all(response.as_bytes()).unwrap();
+				stream.write_all(&response_body).unwrap();
+				if complete {
+					break;
+				}
+			}
+			(received, chunk_count)
+		});
+
+		let dir = std::env::temp_dir().join(format!("rumichat-upload-413-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let file = dir.join("big.bin");
+		let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+		std::fs::write(&file, &data).unwrap();
+
+		let auth = Auth {
+			seed: [7u8; 32],
+			fingerprint: "test".to_string(),
+		};
+		let upload_id = upload_file_list(
+			&auth,
+			&format!("http://127.0.0.1:{}", port),
+			&[file],
+			&|_, _| {},
+		)
+		.unwrap();
+		assert_eq!(upload_id, 43);
+		let (received, chunk_count) = server.join().unwrap();
+		assert_eq!(received, data);
+		assert!(chunk_count > 1);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
