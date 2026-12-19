@@ -1331,6 +1331,257 @@ fn scale_attach_pixbuf(pixbuf: &gdk_pixbuf::Pixbuf) -> gdk_pixbuf::Pixbuf {
 		.unwrap_or_else(|| pixbuf.clone())
 }
 
+//mimetypeから拡張子を引く(保存・既定アプリ用)
+fn extension_from_mimetype(mimetype: &str) -> &'static str {
+	match mimetype {
+		"image/png" => "png",
+		"image/jpeg" => "jpg",
+		"image/gif" => "gif",
+		"image/webp" => "webp",
+		"image/avif" => "avif",
+		"image/jxl" => "jxl",
+		"image/bmp" => "bmp",
+		"image/svg+xml" => "svg",
+		"video/mp4" => "mp4",
+		"video/webm" => "webm",
+		"application/pdf" => "pdf",
+		"application/zip" => "zip",
+		"text/plain" => "txt",
+		_ => "bin",
+	}
+}
+
+//添付ファイルの原本をダウンロードして指定パスへ書く(別スレッド)。
+//完了したらon_done(成功したか)をメインスレッドで呼ぶ
+fn download_file_to(url: String, path: std::path::PathBuf, on_done: impl Fn(bool) + 'static) {
+	//完了はチャネルで受け取り、timeoutで拾う
+	let (sender, receiver) = channel::<bool>();
+	std::thread::spawn(move || {
+		let ok = match net::http_get_url(&url) {
+			Some(data) => std::fs::write(&path, data).is_ok(),
+			None => false,
+		};
+		let _ = sender.send(ok);
+	});
+	glib::timeout_add_local(Duration::from_millis(100), move || {
+		match receiver.try_recv() {
+			Ok(ok) => {
+				on_done(ok);
+				glib::ControlFlow::Break
+			}
+			Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+				on_done(false);
+				glib::ControlFlow::Break
+			}
+		}
+	});
+}
+
+//添付ファイルビュワーの共通枠。モーダルダイアログとして開き、
+//上に「保存」「既定のアプリで開く」ボタンを付ける
+fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
+	let parent = app.borrow().window.clone();
+	let window = gtk::Window::new();
+	window.set_title(Some(&format!("ファイル {} ({})", file.id, file.mimetype)));
+	window.set_transient_for(Some(&parent));
+	window.set_modal(true);
+	window.set_default_size(900, 700);
+
+	let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+	toolbar.set_margin_start(8);
+	toolbar.set_margin_end(8);
+	toolbar.set_margin_top(8);
+	toolbar.set_margin_bottom(8);
+	let save_button = gtk::Button::with_label("保存");
+	let open_button = gtk::Button::with_label("既定のアプリで開く");
+	pack_start(&toolbar, &save_button, false, false, 0);
+	pack_start(&toolbar, &open_button, false, false, 0);
+	pack_start(&vbox, &toolbar, false, false, 0);
+	pack_start(&vbox, content, true, true, 0);
+	window.set_child(Some(&vbox));
+
+	//保存: 保存先を選んで原本をダウンロードする
+	let file_save = file.clone();
+	let window_save = window.clone();
+	save_button.connect_clicked(move |_| {
+		let dialog = gtk::FileChooserNative::new(
+			Some("ファイルを保存"),
+			Some(&window_save),
+			gtk::FileChooserAction::Save,
+			Some("保存"),
+			Some("キャンセル"),
+		);
+		dialog.set_current_name(&format!(
+			"file-{}.{}",
+			file_save.id,
+			extension_from_mimetype(&file_save.mimetype)
+		));
+		let file_dialog = file_save.clone();
+		dialog.connect_response(move |dialog, response| {
+			if response == gtk::ResponseType::Accept {
+				if let Some(path) = dialog.file().and_then(|file| file.path()) {
+					download_file_to(file_dialog.url.clone(), path, |_| {});
+				}
+			}
+			dialog.destroy();
+		});
+		dialog.show();
+	});
+
+	//既定のアプリで開く: 一時ファイルへ落としてOSに渡す
+	let file_open = file.clone();
+	let window_open = window.clone();
+	open_button.connect_clicked(move |_| {
+		let dir = std::env::temp_dir().join("rumichat-viewer");
+		if std::fs::create_dir_all(&dir).is_err() {
+			return;
+		}
+		let path = dir.join(format!(
+			"file-{}.{}",
+			file_open.id,
+			extension_from_mimetype(&file_open.mimetype)
+		));
+		let window_done = window_open.clone();
+		let path_done = path.clone();
+		download_file_to(file_open.url.clone(), path, move |ok| {
+			if ok {
+				let uri = format!("file://{}", path_done.display());
+				gtk::show_uri(Some(&window_done), &uri, gdk::CURRENT_TIME);
+			}
+		});
+	});
+
+	//モーダル中はジョブ・イベント処理を止める既存の仕組みに乗せる
+	let modal_depth = app.borrow().modal_depth.clone();
+	modal_depth.set(modal_depth.get() + 1);
+	window.connect_close_request(move |_| {
+		modal_depth.set(modal_depth.get() - 1);
+		glib::Propagation::Proceed
+	});
+	window.present();
+}
+
+//画像ビュワー。マウスドラッグで移動、ホイールで拡大縮小、
+//ダブルクリックでフィット表示へ戻す
+fn open_image_viewer(app: &SharedApp, file: &AttachFile, pixbuf: &gdk_pixbuf::Pixbuf) {
+	#[derive(Clone, Copy)]
+	struct ViewState {
+		scale: f64,
+		offset_x: f64,
+		offset_y: f64,
+		drag_start_offset: (f64, f64),
+		pointer: (f64, f64),
+	}
+	let state = Rc::new(Cell::new(ViewState {
+		scale: 0.0,
+		offset_x: 0.0,
+		offset_y: 0.0,
+		drag_start_offset: (0.0, 0.0),
+		pointer: (0.0, 0.0),
+	}));
+	let area = gtk::DrawingArea::new();
+	area.set_hexpand(true);
+	area.set_vexpand(true);
+
+	let pixbuf_draw = pixbuf.clone();
+	let state_draw = state.clone();
+	area.set_draw_func(move |_, cr, width, height| {
+		let mut view = state_draw.get();
+		if view.scale == 0.0 {
+			//初回は全体が収まる倍率で中央に置く
+			view.scale = f64::min(
+				width as f64 / pixbuf_draw.width() as f64,
+				height as f64 / pixbuf_draw.height() as f64,
+			);
+			view.offset_x = (width as f64 - pixbuf_draw.width() as f64 * view.scale) / 2.0;
+			view.offset_y = (height as f64 - pixbuf_draw.height() as f64 * view.scale) / 2.0;
+			state_draw.set(view);
+		}
+		//背景
+		cr.set_source_rgb(0.15, 0.15, 0.15);
+		let _ = cr.paint();
+		cr.translate(view.offset_x, view.offset_y);
+		cr.scale(view.scale, view.scale);
+		cr.set_source_pixbuf(&pixbuf_draw, 0.0, 0.0);
+		cr.source().set_filter(if view.scale >= 2.0 {
+			cairo::Filter::Nearest
+		} else {
+			cairo::Filter::Bilinear
+		});
+		let _ = cr.paint();
+	});
+
+	//ドラッグで移動
+	let drag = gtk::GestureDrag::new();
+	let state_drag = state.clone();
+	drag.connect_drag_begin(move |_, _, _| {
+		let mut view = state_drag.get();
+		view.drag_start_offset = (view.offset_x, view.offset_y);
+		state_drag.set(view);
+	});
+	let state_drag = state.clone();
+	let area_drag = area.clone();
+	drag.connect_drag_update(move |_, dx, dy| {
+		let mut view = state_drag.get();
+		view.offset_x = view.drag_start_offset.0 + dx;
+		view.offset_y = view.drag_start_offset.1 + dy;
+		state_drag.set(view);
+		area_drag.queue_draw();
+	});
+	area.add_controller(drag);
+
+	//ポインタ位置を覚えてホイール拡大の中心にする
+	let motion = gtk::EventControllerMotion::new();
+	let state_motion = state.clone();
+	motion.connect_motion(move |_, x, y| {
+		let mut view = state_motion.get();
+		view.pointer = (x, y);
+		state_motion.set(view);
+	});
+	area.add_controller(motion);
+
+	let scroll = gtk::EventControllerScroll::new(
+		gtk::EventControllerScrollFlags::VERTICAL,
+	);
+	let state_scroll = state.clone();
+	let area_scroll = area.clone();
+	scroll.connect_scroll(move |_, _, dy| {
+		let mut view = state_scroll.get();
+		if view.scale == 0.0 {
+			return glib::Propagation::Proceed;
+		}
+		let factor = (-dy * 0.1).exp();
+		let new_scale = (view.scale * factor).clamp(0.01, 64.0);
+		//ポインタ位置の画像上の点が動かないように寄せる
+		let ratio = new_scale / view.scale;
+		view.offset_x = view.pointer.0 - (view.pointer.0 - view.offset_x) * ratio;
+		view.offset_y = view.pointer.1 - (view.pointer.1 - view.offset_y) * ratio;
+		view.scale = new_scale;
+		state_scroll.set(view);
+		area_scroll.queue_draw();
+		glib::Propagation::Stop
+	});
+	area.add_controller(scroll);
+
+	//ダブルクリックでフィットへ戻す
+	let click = gtk::GestureClick::new();
+	let state_click = state.clone();
+	let area_click = area.clone();
+	click.connect_released(move |_, n_press, _, _| {
+		if n_press == 2 {
+			let mut view = state_click.get();
+			view.scale = 0.0;
+			state_click.set(view);
+			area_click.queue_draw();
+		}
+	});
+	area.add_controller(click);
+
+	open_file_viewer(app, file, &area.upcast::<gtk::Widget>());
+}
+
 //添付ファイル1件分の表示部品。画像は取得して表示し、それ以外はリンクにする
 fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 	let is_image = file.mimetype.starts_with("image/") && file.url.is_empty() == false;
@@ -1372,14 +1623,13 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 				image.set_halign(gtk::Align::Start);
 				image.set_valign(gtk::Align::Start);
 				image.set_tooltip_text(Some(&file.url));
-				//クリックで元のURLをブラウザで開く
-				let window_weak = app.borrow().window.downgrade();
-				let url = file.url.clone();
+				//クリックでアプリ内ビュワーを開く
+				let app_viewer = app.clone();
+				let file_viewer = file.clone();
+				let pixbuf_viewer = pixbuf.clone();
 				let click = gtk::GestureClick::new();
 				click.connect_released(move |_, _, _, _| {
-					if let Some(window) = window_weak.upgrade() {
-						gtk::show_uri(Some(&window), &url, gdk::CURRENT_TIME);
-					}
+					open_image_viewer(&app_viewer, &file_viewer, &pixbuf_viewer);
 				});
 				image.add_controller(click);
 				return image.upcast::<gtk::Widget>();
@@ -5072,7 +5322,7 @@ fn build_ui_and_run(
 	}
 	refresh_dm_list(&app);
 	refresh_group_list(&app);
-window.present();
+	window.present();
 	app.borrow().rebuild_member_icons();
 	app.borrow().rebuild_left_list();
 	main_loop.run();
