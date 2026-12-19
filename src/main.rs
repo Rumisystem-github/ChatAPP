@@ -368,6 +368,8 @@ struct App {
 	pending_file_box: gtk::Grid,
 	//添付画像のキャッシュ(ファイルID→Pixbuf。失敗はNoneで覚えて再取得しない)
 	file_image_cache: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
+	//GIF等のアニメーション(静止画は入れない)
+	file_animation_cache: HashMap<i64, gdk_pixbuf::PixbufAnimation>,
 	file_image_fetching: HashSet<i64>,
 	//添付ファイル先頭バイトのキャッシュ(バイナリ16進数プレビュー用)
 	file_head_cache: HashMap<i64, Option<Vec<u8>>>,
@@ -1565,7 +1567,53 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 
 //画像ビュワー。マウスドラッグで移動、ホイールで拡大縮小、
 //ダブルクリックでフィット表示へ戻す
-fn open_image_viewer(app: &SharedApp, file: &AttachFile, pixbuf: &gdk_pixbuf::Pixbuf) {
+//Pictureへアニメーション(GIF等)を再生する。ウィジェットが消えたら止まる
+fn animate_picture(
+	picture: &gtk::Picture,
+	animation: &gdk_pixbuf::PixbufAnimation,
+	max_width: i32,
+	max_height: i32,
+) {
+	let iter = Rc::new(RefCell::new(
+		animation.iter(Some(std::time::SystemTime::now())),
+	));
+	let picture_weak = picture.downgrade();
+	glib::timeout_add_local(Duration::from_millis(33), move || {
+		let picture = match picture_weak.upgrade() {
+			Some(picture) => picture,
+			None => return glib::ControlFlow::Break,
+		};
+		let frame = {
+			let iter = iter.borrow();
+			iter.advance(std::time::SystemTime::now());
+			iter.pixbuf()
+		};
+		let scaled = if frame.width() > max_width || frame.height() > max_height {
+			let ratio = f64::min(
+				max_width as f64 / frame.width() as f64,
+				max_height as f64 / frame.height() as f64,
+			);
+			frame
+				.scale_simple(
+					((frame.width() as f64 * ratio) as i32).max(1),
+					((frame.height() as f64 * ratio) as i32).max(1),
+					gdk_pixbuf::InterpType::Bilinear,
+				)
+				.unwrap_or(frame)
+		} else {
+			frame
+		};
+		picture.set_pixbuf(Some(&scaled));
+		glib::ControlFlow::Continue
+	});
+}
+
+fn open_image_viewer(
+	app: &SharedApp,
+	file: &AttachFile,
+	pixbuf: &gdk_pixbuf::Pixbuf,
+	animation: Option<gdk_pixbuf::PixbufAnimation>,
+) {
 	#[derive(Clone, Copy)]
 	struct ViewState {
 		scale: f64,
@@ -1585,7 +1633,30 @@ fn open_image_viewer(app: &SharedApp, file: &AttachFile, pixbuf: &gdk_pixbuf::Pi
 	area.set_hexpand(true);
 	area.set_vexpand(true);
 
+	//GIF等は現在フレームを差し替えながら描く
+	let current_frame = Rc::new(RefCell::new(pixbuf.clone()));
+	if let Some(animation) = &animation {
+			let iter = Rc::new(RefCell::new(
+			animation.iter(Some(std::time::SystemTime::now())),
+		));
+		let frame_tick = current_frame.clone();
+		let area_weak = area.downgrade();
+		glib::timeout_add_local(Duration::from_millis(33), move || {
+			let area = match area_weak.upgrade() {
+				Some(area) => area,
+				None => return glib::ControlFlow::Break,
+			};
+			{
+				let iter = iter.borrow();
+				iter.advance(std::time::SystemTime::now());
+				*frame_tick.borrow_mut() = iter.pixbuf();
+			}
+			area.queue_draw();
+			glib::ControlFlow::Continue
+		});
+	}
 	let pixbuf_draw = pixbuf.clone();
+	let frame_draw = current_frame.clone();
 	let state_draw = state.clone();
 	area.set_draw_func(move |_, cr, width, height| {
 		let mut view = state_draw.get();
@@ -1604,7 +1675,7 @@ fn open_image_viewer(app: &SharedApp, file: &AttachFile, pixbuf: &gdk_pixbuf::Pi
 		let _ = cr.paint();
 		cr.translate(view.offset_x, view.offset_y);
 		cr.scale(view.scale, view.scale);
-		cr.set_source_pixbuf(&pixbuf_draw, 0.0, 0.0);
+		cr.set_source_pixbuf(&frame_draw.borrow(), 0.0, 0.0);
 		cr.source().set_filter(if view.scale >= 2.0 {
 			cairo::Filter::Nearest
 		} else {
@@ -1724,12 +1795,31 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 				image.set_valign(gtk::Align::Start);
 				image.set_tooltip_text(Some(&file.url));
 				//クリックでアプリ内ビュワーを開く
+				//GIF等はアニメーション再生する
+				let animation = app
+					.borrow()
+					.file_animation_cache
+					.get(&file.id)
+					.cloned();
+				if let Some(animation) = &animation {
+					animate_picture(
+						&image,
+						animation,
+						ATTACH_IMAGE_MAX_WIDTH,
+						ATTACH_IMAGE_MAX_HEIGHT,
+					);
+				}
 				let app_viewer = app.clone();
 				let file_viewer = file.clone();
 				let pixbuf_viewer = pixbuf.clone();
 				let click = gtk::GestureClick::new();
 				click.connect_released(move |_, _, _, _| {
-					open_image_viewer(&app_viewer, &file_viewer, &pixbuf_viewer);
+					open_image_viewer(
+						&app_viewer,
+						&file_viewer,
+						&pixbuf_viewer,
+						animation.clone(),
+					);
 				});
 				image.add_controller(click);
 				return image.upcast::<gtk::Widget>();
@@ -2713,6 +2803,15 @@ fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path
 		image.set_size_request(PENDING_TILE_SIZE - 12, 64);
 		image.set_halign(gtk::Align::Center);
 		image.set_valign(gtk::Align::Center);
+		//GIF等は添付時プレビューでも再生する
+		if mimetype == "image/gif" {
+			use gdk_pixbuf::prelude::PixbufAnimationExt;
+			if let Ok(animation) = gdk_pixbuf::PixbufAnimation::from_file(path) {
+				if animation.is_static_image() == false {
+					animate_picture(&image, &animation, PENDING_TILE_SIZE - 12, 64);
+				}
+			}
+		}
 		pack_start(&content, &image, true, true, 0);
 	} else {
 		let preview_text = text_preview_text(path).or_else(|| hex_preview_text(path));
@@ -4075,12 +4174,30 @@ fn handle_job(app: &SharedApp, job: Job) {
 			let row_index_list: Vec<usize> = {
 				let mut borrowed = app.borrow_mut();
 				borrowed.file_image_fetching.remove(&file_id);
-				let pixbuf = data.and_then(|data| {
-					let loader = gdk_pixbuf::PixbufLoader::new();
-					loader.write(&data).ok()?;
-					loader.close().ok()?;
-					loader.pixbuf()
-				});
+				let (pixbuf, animation) = match data {
+					Some(data) => {
+						use gdk_pixbuf::prelude::{
+							PixbufAnimationExt, PixbufLoaderExt,
+						};
+						let loader = gdk_pixbuf::PixbufLoader::new();
+						let loaded = loader.write(&data).is_ok()
+							&& loader.close().is_ok();
+						if loaded {
+							let animation = loader
+								.animation()
+								.filter(|animation| {
+									animation.is_static_image() == false
+								});
+							(loader.pixbuf(), animation)
+						} else {
+							(None, None)
+						}
+					}
+					None => (None, None),
+				};
+				if let Some(animation) = animation {
+					borrowed.file_animation_cache.insert(file_id, animation);
+				}
 				borrowed.file_image_cache.insert(file_id, pixbuf);
 				borrowed
 					.rows
@@ -5171,6 +5288,7 @@ fn build_ui_and_run(
 		pending_file_bar: pending_file_bar.clone(),
 		pending_file_box: pending_file_box.clone(),
 		file_image_cache: HashMap::new(),
+		file_animation_cache: HashMap::new(),
 		file_image_fetching: HashSet::new(),
 		file_head_cache: HashMap::new(),
 		file_head_fetching: HashSet::new(),
