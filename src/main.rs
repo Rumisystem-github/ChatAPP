@@ -1370,12 +1370,7 @@ fn download_file_to_progress(
 	std::thread::spawn(move || {
 		let progress_sender = sender.clone();
 		//途中まで落ちたファイルを完成品と誤認しないよう.partへ落としてから移す
-		let part_path = path.with_extension(format!(
-			"{}.part",
-			path.extension()
-				.map(|extension| extension.to_string_lossy().to_string())
-				.unwrap_or_default()
-		));
+		let part_path = unique_temp_path(&path);
 		let downloaded =
 			net::http_download_url_to_file(&url, &part_path, &move |received, total| {
 				let _ = progress_sender.send(DownloadEvent::Progress(received, total));
@@ -1572,12 +1567,25 @@ fn cached_viewer_path(file: &AttachFile) -> Option<std::path::PathBuf> {
 	}
 }
 
+//同時に走るスレッド同士でぶつからない一時パスを作る
+//(同じ添付のサムネ取得とビュワー表示、複数動画のサムネ取得が並行するため)
+fn unique_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	let mut name = path
+		.file_name()
+		.map(|name| name.to_string_lossy().to_string())
+		.unwrap_or_default();
+	name.push_str(&format!(".{}-{}.part", std::process::id(), count));
+	path.with_file_name(name)
+}
+
 //キャッシュへ書く(.part経由で半端なファイルを残さない)
 fn write_cache_file(path: &std::path::Path, data: &[u8]) {
 	if let Some(dir) = path.parent() {
 		let _ = std::fs::create_dir_all(dir);
 	}
-	let part_path = path.with_extension("part");
+	let part_path = unique_temp_path(path);
 	if std::fs::write(&part_path, data).is_ok() {
 		let _ = std::fs::rename(&part_path, path);
 	}
@@ -1906,8 +1914,7 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 											if let Some(dir) = cache_path.parent() {
 												let _ = std::fs::create_dir_all(dir);
 											}
-											let part_path =
-												cache_path.with_extension("part");
+											let part_path = unique_temp_path(&cache_path);
 											let downloaded =
 												net::http_download_url_to_file(
 													&url,
@@ -2783,11 +2790,10 @@ fn video_frame_pixbuf(path: &std::path::Path) -> Option<gdk_pixbuf::Pixbuf> {
 	}
 	let mut result = None;
 	for seek in ["1", "0"] {
-		let output_path = std::env::temp_dir().join(format!(
-			"rumichat-thumb-{}-{}.png",
-			std::process::id(),
-			seek
-		));
+		let output_path = unique_temp_path(
+			&std::env::temp_dir().join(format!("rumichat-thumb-{}.png", seek)),
+		)
+		.with_extension("png");
 		let status = std::process::Command::new("ffmpeg")
 			.args(["-v", "error", "-ss", seek, "-i"])
 			.arg(path)
@@ -2821,11 +2827,10 @@ fn video_frame_pixbuf(path: &std::path::Path) -> Option<gdk_pixbuf::Pixbuf> {
 //映像の先頭フレームをPNGバイト列で返す(スレッド間受け渡し用)
 fn video_frame_png_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
 	for seek in ["1", "0"] {
-		let output_path = std::env::temp_dir().join(format!(
-			"rumichat-thumb-{}-{}.png",
-			std::process::id(),
-			seek
-		));
+		let output_path = unique_temp_path(
+			&std::env::temp_dir().join(format!("rumichat-thumb-{}.png", seek)),
+		)
+		.with_extension("png");
 		let status = std::process::Command::new("ffmpeg")
 			.args(["-v", "error", "-ss", seek, "-i"])
 			.arg(path)
