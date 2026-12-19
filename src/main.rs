@@ -2370,6 +2370,52 @@ fn refresh_pending_file_bar(app: &SharedApp) {
 }
 
 //添付ファイルを選んで送信待ちに入れる
+//クリップボードに画像があれば添付待ちに追加する。処理したらtrue
+fn paste_clipboard_image(app: &SharedApp) -> bool {
+	use gdk::prelude::TextureExt;
+	if app.borrow().current_room_id.is_none() || app.borrow().editing_active {
+		return false;
+	}
+	let clipboard = app.borrow().entry.clipboard();
+	let formats = clipboard.formats();
+	let has_image = formats.contains_type(gdk::Texture::static_type())
+		|| formats
+			.mime_types()
+			.iter()
+			.any(|mime| mime.starts_with("image/"));
+	if has_image == false {
+		return false;
+	}
+	let app_clone = app.clone();
+	clipboard.read_texture_async(None::<&gtk::gio::Cancellable>, move |result| {
+		let texture = match result {
+			Ok(Some(texture)) => texture,
+			_ => return,
+		};
+		//PNGとして一時ファイルへ保存し、そのパスを添付待ちに入れる
+		let dir = std::env::temp_dir().join("rumichat-paste");
+		if std::fs::create_dir_all(&dir).is_err() {
+			return;
+		}
+		let millis = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map(|duration| duration.as_millis())
+			.unwrap_or(0);
+		let path = dir.join(format!("paste-{}.png", millis));
+		if texture.save_to_png(&path).is_err() {
+			return;
+		}
+		{
+			let mut borrowed = app_clone.borrow_mut();
+			if borrowed.pending_file_list.len() < net::MAX_ATTACH_COUNT {
+				borrowed.pending_file_list.push(path);
+			}
+		}
+		refresh_pending_file_bar(&app_clone);
+	});
+	true
+}
+
 fn choose_attach_files(app: &SharedApp) {
 	use gtk::gio::prelude::*;
 	if app.borrow().current_room_id.is_none() || app.borrow().editing_active {
@@ -2724,6 +2770,19 @@ fn on_entry_key_press(
 				return glib::Propagation::Stop;
 			}
 			glib::Propagation::Proceed
+		}
+		gdk::Key::v | gdk::Key::V => {
+			//Ctrl+V(macOSでは⌘V)。クリップボードに画像があれば
+			//テキスト貼り付けではなく添付として扱う
+			#[cfg(target_os = "macos")]
+			let primary = state.contains(gdk::ModifierType::META_MASK);
+			#[cfg(not(target_os = "macos"))]
+			let primary = state.contains(gdk::ModifierType::CONTROL_MASK);
+			if primary && paste_clipboard_image(app) {
+				glib::Propagation::Stop
+			} else {
+				glib::Propagation::Proceed
+			}
 		}
 		_ => glib::Propagation::Proceed,
 	}
