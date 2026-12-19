@@ -643,6 +643,230 @@ pub fn http_get_url_head(url: &str, max_len: usize) -> Option<Vec<u8>> {
 	None
 }
 
+//任意URLをファイルへストリーミングダウンロードする(サイズ上限なし)。
+//動画ビュワー・保存・既定アプリ用。progressは(受信済み, 合計)
+pub fn http_download_url_to_file(
+	url: &str,
+	path: &std::path::Path,
+	progress: &dyn Fn(u64, Option<u64>),
+) -> bool {
+	let mut current = url.to_string();
+	for _ in 0..6 {
+		let (base, request_path) = match split_url(&current) {
+			Some(pair) => pair,
+			None => return false,
+		};
+		match download_once(&base, &request_path, path, progress) {
+			DownloadResult::Done => return true,
+			DownloadResult::Redirect(location) => {
+				if location.starts_with("http") {
+					current = location;
+				} else if location.starts_with('/') {
+					current = format!("{}{}", base, location);
+				} else {
+					return false;
+				}
+			}
+			DownloadResult::Failed => return false,
+		}
+	}
+	false
+}
+
+enum DownloadResult {
+	Done,
+	Redirect(String),
+	Failed,
+}
+
+fn download_once(
+	base_url: &str,
+	path: &str,
+	file_path: &std::path::Path,
+	progress: &dyn Fn(u64, Option<u64>),
+) -> DownloadResult {
+	let (tls, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
+		(true, rest)
+	} else if let Some(rest) = base_url.strip_prefix("http://") {
+		(false, rest)
+	} else {
+		return DownloadResult::Failed;
+	};
+	let authority = rest.split('/').next().unwrap_or("");
+	let default_port = if tls { 443 } else { 80 };
+	let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+		match rest.split_once(']') {
+			Some((host, port_part)) => (
+				host,
+				port_part
+					.strip_prefix(':')
+					.and_then(|port_text| port_text.parse().ok())
+					.unwrap_or(default_port),
+			),
+			None => (authority, default_port),
+		}
+	} else {
+		match authority.rsplit_once(':') {
+			Some((host, port_text)) => (host, port_text.parse().unwrap_or(default_port)),
+			None => (authority, default_port),
+		}
+	};
+	let mut stream = match connect(host, port, tls, 30) {
+		Some(stream) => stream,
+		None => return DownloadResult::Failed,
+	};
+	let request = format!(
+		"GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+		path, authority
+	);
+	if stream.write_all(request.as_bytes()).is_err() {
+		return DownloadResult::Failed;
+	}
+	//ヘッダーを読み切る
+	let mut raw: Vec<u8> = Vec::new();
+	let mut buf = [0u8; 16384];
+	let header_end = loop {
+		if let Some(split) = find_subslice(&raw, b"\r\n\r\n") {
+			break split;
+		}
+		if raw.len() > 65536 {
+			return DownloadResult::Failed;
+		}
+		match stream.read(&mut buf) {
+			Ok(0) => return DownloadResult::Failed,
+			Ok(count) => raw.extend_from_slice(&buf[..count]),
+			Err(_) => return DownloadResult::Failed,
+		}
+	};
+	let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+	let status: u16 = header_text
+		.lines()
+		.next()
+		.and_then(|line| line.split_whitespace().nth(1))
+		.and_then(|text| text.parse().ok())
+		.unwrap_or(0);
+	let mut location = None;
+	let mut chunked = false;
+	let mut content_length: Option<u64> = None;
+	for line in header_text.lines().skip(1) {
+		if let Some((name, value)) = line.split_once(':') {
+			let name = name.trim().to_lowercase();
+			let value = value.trim();
+			match name.as_str() {
+				"location" => location = Some(value.to_string()),
+				"transfer-encoding" => {
+					if value.to_lowercase().contains("chunked") {
+						chunked = true;
+					}
+				}
+				"content-length" => content_length = value.parse().ok(),
+				_ => {}
+			}
+		}
+	}
+	if [301, 302, 303, 307, 308].contains(&status) {
+		return match location {
+			Some(location) => DownloadResult::Redirect(location),
+			None => DownloadResult::Failed,
+		};
+	}
+	if status != 200 {
+		return DownloadResult::Failed;
+	}
+	let mut file = match std::fs::File::create(file_path) {
+		Ok(file) => file,
+		Err(_) => return DownloadResult::Failed,
+	};
+	let mut received: u64 = 0;
+	let mut pending: Vec<u8> = raw[header_end + 4..].to_vec();
+	//chunkedの状態: 残りチャンク長(Noneはサイズ行待ち)
+	let mut chunk_remaining: Option<usize> = None;
+	loop {
+		if pending.is_empty() {
+			match stream.read(&mut buf) {
+				Ok(0) => break,
+				Ok(count) => pending.extend_from_slice(&buf[..count]),
+				Err(_) => break,
+			}
+			continue;
+		}
+		if chunked {
+			match chunk_remaining {
+				None => {
+					let line_end = match find_subslice(&pending, b"\r\n") {
+						Some(offset) => offset,
+						None => {
+							//サイズ行が途中で切れている。続きを読む
+							match stream.read(&mut buf) {
+								Ok(0) => break,
+								Ok(count) => pending.extend_from_slice(&buf[..count]),
+								Err(_) => break,
+							}
+							continue;
+						}
+					};
+					let size_text =
+						String::from_utf8_lossy(&pending[..line_end]).to_string();
+					let size = usize::from_str_radix(
+						size_text.split(';').next().unwrap_or("").trim(),
+						16,
+					)
+					.unwrap_or(0);
+					pending.drain(..line_end + 2);
+					if size == 0 {
+						break;
+					}
+					chunk_remaining = Some(size);
+				}
+				Some(remaining) => {
+					let take = remaining.min(pending.len());
+					if file.write_all(&pending[..take]).is_err() {
+						return DownloadResult::Failed;
+					}
+					received += take as u64;
+					progress(received, content_length);
+					pending.drain(..take);
+					if take == remaining {
+						//チャンク末尾のCRLFを読み飛ばす
+						while pending.len() < 2 {
+							match stream.read(&mut buf) {
+								Ok(0) => break,
+								Ok(count) => pending.extend_from_slice(&buf[..count]),
+								Err(_) => break,
+							}
+						}
+						if pending.len() >= 2 {
+							pending.drain(..2);
+						}
+						chunk_remaining = None;
+					} else {
+						chunk_remaining = Some(remaining - take);
+					}
+				}
+			}
+		} else {
+			if file.write_all(&pending).is_err() {
+				return DownloadResult::Failed;
+			}
+			received += pending.len() as u64;
+			progress(received, content_length);
+			pending.clear();
+			if let Some(total) = content_length {
+				if received >= total {
+					break;
+				}
+			}
+		}
+	}
+	if file.flush().is_err() {
+		return DownloadResult::Failed;
+	}
+	match content_length {
+		Some(total) if received < total => DownloadResult::Failed,
+		_ => DownloadResult::Done,
+	}
+}
+
 fn split_url(url: &str) -> Option<(String, String)> {
 	let scheme_end = url.find("://")? + 3;
 	let path_start = url[scheme_end..].find('/').map(|offset| scheme_end + offset);
@@ -1252,6 +1476,52 @@ mod tests {
 			guess_mimetype(std::path::Path::new("noext")),
 			"application/octet-stream"
 		);
+	}
+
+	//リダイレクト+chunkedのストリーミングダウンロード
+	#[test]
+	fn download_to_file_chunked() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			//1回目: リダイレクト
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut buf = [0u8; 4096];
+			let _ = stream.read(&mut buf);
+			let _ = stream.write_all(
+				b"HTTP/1.1 302 Found\r\nLocation: /file.bin\r\nContent-Length: 0\r\n\r\n",
+			);
+			//2回目: chunkedで本文
+			let (mut stream, _) = listener.accept().unwrap();
+			let _ = stream.read(&mut buf);
+			let body = vec![0xABu8; 100000];
+			let mut response =
+				b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+			for chunk in body.chunks(30000) {
+				response.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+				response.extend_from_slice(chunk);
+				response.extend_from_slice(b"\r\n");
+			}
+			response.extend_from_slice(b"0\r\n\r\n");
+			let _ = stream.write_all(&response);
+		});
+		let path = std::env::temp_dir().join(format!(
+			"rumichat-download-test-{}.bin",
+			std::process::id()
+		));
+		let progress = std::cell::Cell::new(0u64);
+		let ok = http_download_url_to_file(
+			&format!("http://127.0.0.1:{}/old", port),
+			&path,
+			&|received, _| progress.set(received),
+		);
+		server.join().unwrap();
+		assert!(ok);
+		assert_eq!(progress.get(), 100000);
+		let data = std::fs::read(&path).unwrap();
+		let _ = std::fs::remove_file(&path);
+		assert_eq!(data.len(), 100000);
+		assert!(data.iter().all(|byte| *byte == 0xAB));
 	}
 
 	//モックサーバー相手に初期化→分割アップロード→完了まで通す

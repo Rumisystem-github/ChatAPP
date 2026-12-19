@@ -1356,13 +1356,47 @@ fn extension_from_mimetype(mimetype: &str) -> &'static str {
 //添付ファイルの原本をダウンロードして指定パスへ書く(別スレッド)。
 //完了したらon_done(成功したか)をメインスレッドで呼ぶ
 fn download_file_to(url: String, path: std::path::PathBuf, on_done: impl Fn(bool) + 'static) {
-	download_bytes(url, move |data| {
-		let ok = match data {
-			Some(data) => std::fs::write(&path, data).is_ok(),
-			None => false,
-		};
-		on_done(ok);
+	download_file_to_progress(url, path, |_, _| {}, on_done);
+}
+
+//原本をファイルへストリーミングダウンロードする(サイズ上限なし、別スレッド)
+fn download_file_to_progress(
+	url: String,
+	path: std::path::PathBuf,
+	on_progress: impl Fn(u64, Option<u64>) + 'static,
+	on_done: impl Fn(bool) + 'static,
+) {
+	let (sender, receiver) = channel::<DownloadEvent>();
+	std::thread::spawn(move || {
+		let progress_sender = sender.clone();
+		let ok = net::http_download_url_to_file(&url, &path, &move |received, total| {
+			let _ = progress_sender.send(DownloadEvent::Progress(received, total));
+		});
+		let _ = sender.send(DownloadEvent::Done(ok));
 	});
+	glib::timeout_add_local(Duration::from_millis(100), move || loop {
+		match receiver.try_recv() {
+			Ok(DownloadEvent::Progress(received, total)) => {
+				on_progress(received, total);
+			}
+			Ok(DownloadEvent::Done(ok)) => {
+				on_done(ok);
+				return glib::ControlFlow::Break;
+			}
+			Err(std::sync::mpsc::TryRecvError::Empty) => {
+				return glib::ControlFlow::Continue;
+			}
+			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+				on_done(false);
+				return glib::ControlFlow::Break;
+			}
+		}
+	});
+}
+
+enum DownloadEvent {
+	Progress(u64, Option<u64>),
+	Done(bool),
 }
 
 //原本をダウンロードしてバイト列で受け取る(別スレッド)
@@ -1466,9 +1500,24 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 		file.id,
 		extension_from_mimetype(&file.mimetype)
 	));
-	download_file_to(file.url.clone(), path.clone(), move |ok| {
+	let label_progress = label.clone();
+	download_file_to_progress(
+		file.url.clone(),
+		path.clone(),
+		move |received, total| {
+			label_progress.set_text(&match total {
+				Some(total) if total > 0 => format!(
+					"読み込み中… {}% ({} / {})",
+					received * 100 / total,
+					format_size(received),
+					format_size(total)
+				),
+				_ => format!("読み込み中… {}", format_size(received)),
+			});
+		},
+		move |ok| {
 		if ok == false {
-			label.set_text("読み込みに失敗しました(16MiBを超えるファイルは表示できません)");
+			label.set_text("読み込みに失敗しました");
 			return;
 		}
 		let video = gtk::Video::for_filename(Some(&path));
@@ -1477,7 +1526,8 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 		video.set_vexpand(true);
 		container.remove(&label);
 		pack_start(&container, &video, true, true, 0);
-	});
+		},
+	);
 }
 
 //添付ファイルビュワーの共通枠。モーダルダイアログとして開き、
