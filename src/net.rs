@@ -93,6 +93,54 @@ fn default_config_dir() -> PathBuf {
 	PathBuf::from(".rumichat")
 }
 
+//添付ファイル等のキャッシュ置き場
+pub fn cache_dir() -> PathBuf {
+	if let Some(dir) = env_nonempty_os("RUMICHAT_CACHE_DIR") {
+		return PathBuf::from(dir);
+	}
+	default_cache_dir()
+}
+
+#[cfg(windows)]
+fn default_cache_dir() -> PathBuf {
+	if let Some(local_app_data) = env_nonempty_os("LOCALAPPDATA") {
+		return PathBuf::from(local_app_data).join("rumichat").join("cache");
+	}
+	if let Some(home) = env_nonempty_os("USERPROFILE") {
+		return PathBuf::from(home)
+			.join("AppData")
+			.join("Local")
+			.join("rumichat")
+			.join("cache");
+	}
+	std::env::temp_dir().join("rumichat-cache")
+}
+
+#[cfg(target_os = "macos")]
+fn default_cache_dir() -> PathBuf {
+	if let Some(home) = env_nonempty_os("HOME") {
+		return PathBuf::from(home)
+			.join("Library")
+			.join("Caches")
+			.join("rumichat");
+	}
+	std::env::temp_dir().join("rumichat-cache")
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn default_cache_dir() -> PathBuf {
+	if let Some(xdg_cache) = env_nonempty_os("XDG_CACHE_HOME") {
+		let xdg_cache = PathBuf::from(xdg_cache);
+		if xdg_cache.is_absolute() {
+			return xdg_cache.join("rumichat");
+		}
+	}
+	if let Some(home) = env_nonempty_os("HOME") {
+		return PathBuf::from(home).join(".cache").join("rumichat");
+	}
+	std::env::temp_dir().join("rumichat-cache")
+}
+
 fn env_url(name: &str, default: &str) -> String {
 	let value = std::env::var(name)
 		.ok()
