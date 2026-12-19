@@ -2064,6 +2064,109 @@ fn make_marquee_name_label(name: &str, on_image: bool) -> gtk::Label {
 	label
 }
 
+//映像の先頭付近のフレームをffmpegで取り出す。無ければNone
+fn video_frame_pixbuf(path: &std::path::Path) -> Option<gdk_pixbuf::Pixbuf> {
+	//同じファイルで何度も取り出さないようキャッシュする
+	thread_local! {
+		static CACHE: std::cell::RefCell<
+			std::collections::HashMap<(std::path::PathBuf, u64), Option<gdk_pixbuf::Pixbuf>>,
+		> = std::cell::RefCell::new(std::collections::HashMap::new());
+	}
+	let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+	let key = (path.to_path_buf(), size);
+	if let Some(cached) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+		return cached;
+	}
+	let mut result = None;
+	for seek in ["1", "0"] {
+		let output_path = std::env::temp_dir().join(format!(
+			"rumichat-thumb-{}-{}.png",
+			std::process::id(),
+			seek
+		));
+		let status = std::process::Command::new("ffmpeg")
+			.args(["-v", "error", "-ss", seek, "-i"])
+			.arg(path)
+			.args([
+				"-frames:v",
+				"1",
+				"-vf",
+				"scale=256:-2",
+				"-y",
+			])
+			.arg(&output_path)
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.status();
+		if let Ok(status) = status {
+			if status.success() {
+				result = gdk_pixbuf::Pixbuf::from_file(&output_path).ok();
+			}
+		}
+		let _ = std::fs::remove_file(&output_path);
+		if result.is_some() {
+			break;
+		}
+	}
+	CACHE.with(|cache| {
+		cache.borrow_mut().insert(key, result.clone());
+	});
+	result
+}
+
+//タイルプレビュー用の画像。画像ファイルそのものか、映像の先頭フレーム
+fn pending_preview_pixbuf(path: &std::path::Path, mimetype: &str) -> Option<gdk_pixbuf::Pixbuf> {
+	if mimetype.starts_with("image/") {
+		gdk_pixbuf::Pixbuf::from_file_at_scale(path, 256, 256, true).ok()
+	} else if mimetype.starts_with("video/") {
+		video_frame_pixbuf(path)
+	} else {
+		None
+	}
+}
+
+//バイナリの先頭を大文字16進数で並べる(1行6バイト、最大5行)
+fn hex_preview_text(path: &std::path::Path) -> Option<String> {
+	use std::io::Read;
+	let mut file = std::fs::File::open(path).ok()?;
+	let mut buffer = [0u8; 30];
+	let read = file.read(&mut buffer).ok()?;
+	if read == 0 {
+		return None;
+	}
+	let mut line_list: Vec<String> = Vec::new();
+	for chunk in buffer[..read].chunks(6) {
+		let parts: Vec<String> = chunk.iter().map(|byte| format!("{:02X}", byte)).collect();
+		line_list.push(parts.join(" "));
+	}
+	Some(line_list.join("\n"))
+}
+
+//テキストファイルなら先頭数行を返す
+fn text_preview_text(path: &std::path::Path) -> Option<String> {
+	use std::io::Read;
+	let mut file = std::fs::File::open(path).ok()?;
+	let mut buffer = [0u8; 512];
+	let read = file.read(&mut buffer).ok()?;
+	let text = std::str::from_utf8(&buffer[..read]).ok()?;
+	if text
+		.chars()
+		.any(|ch| ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t')
+	{
+		return None;
+	}
+	let line_list: Vec<String> = text
+		.lines()
+		.take(5)
+		.map(|line| line.chars().take(14).collect())
+		.collect();
+	if line_list.is_empty() {
+		None
+	} else {
+		Some(line_list.join("\n"))
+	}
+}
+
 //送信待ちファイル1件分の正方形タイル。
 //上:ファイル名(長ければ自動スクロール) 中央:内容のプレビュー。
 //画像は比率を変えず拡大してぼかしたものを背景に置き、
@@ -2076,39 +2179,39 @@ fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path
 	let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 	let mimetype = net::guess_mimetype(path);
 
+	//プレビュー画像(画像そのもの/映像の先頭フレーム)
+	let preview = pending_preview_pixbuf(path, &mimetype);
 	//背景用のぼかし画像。比率は変えずタイルを覆う大きさにして、
 	//一度小さくしてから拡大することでぼかす
-	let background = if mimetype.starts_with("image/") {
-		gdk_pixbuf::Pixbuf::file_info(path).and_then(|(_, width, height)| {
-			if width <= 0 || height <= 0 {
-				return None;
-			}
-			let ratio = f64::max(
-				PENDING_TILE_SIZE as f64 / width as f64,
-				PENDING_TILE_SIZE as f64 / height as f64,
-			);
-			let cover_width = (width as f64 * ratio).ceil() as i32;
-			let cover_height = (height as f64 * ratio).ceil() as i32;
-			gdk_pixbuf::Pixbuf::from_file_at_scale(path, cover_width, cover_height, false)
-				.ok()
-				.and_then(|pixbuf| {
-					pixbuf.scale_simple(
-						(cover_width / 8).max(1),
-						(cover_height / 8).max(1),
-						gdk_pixbuf::InterpType::Bilinear,
-					)
-				})
-				.and_then(|pixbuf| {
-					pixbuf.scale_simple(
-						cover_width,
-						cover_height,
-						gdk_pixbuf::InterpType::Bilinear,
-					)
-				})
-		})
-	} else {
-		None
-	};
+	let background = preview.as_ref().and_then(|pixbuf| {
+		let width = pixbuf.width();
+		let height = pixbuf.height();
+		if width <= 0 || height <= 0 {
+			return None;
+		}
+		let ratio = f64::max(
+			PENDING_TILE_SIZE as f64 / width as f64,
+			PENDING_TILE_SIZE as f64 / height as f64,
+		);
+		let cover_width = (width as f64 * ratio).ceil() as i32;
+		let cover_height = (height as f64 * ratio).ceil() as i32;
+		pixbuf
+			.scale_simple(cover_width, cover_height, gdk_pixbuf::InterpType::Bilinear)
+			.and_then(|pixbuf| {
+				pixbuf.scale_simple(
+					(cover_width / 8).max(1),
+					(cover_height / 8).max(1),
+					gdk_pixbuf::InterpType::Bilinear,
+				)
+			})
+			.and_then(|pixbuf| {
+				pixbuf.scale_simple(
+					cover_width,
+					cover_height,
+					gdk_pixbuf::InterpType::Bilinear,
+				)
+			})
+	});
 	let on_image = background.is_some();
 
 	//タイル本体はオーバーレイ。背景・中央プレビュー・ファイル名を重ねる
@@ -2150,17 +2253,13 @@ fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path
 	foreground.set_margin_start(4);
 	foreground.set_margin_end(4);
 
-	//中央のプレビュー。画像は縮小表示、それ以外は拡張子とサイズ
+	//中央のプレビュー。画像/映像は縮小表示、テキストは先頭数行、
+	//バイナリは先頭を大文字16進数で表示する
 	let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
 	content.set_halign(gtk::Align::Center);
 	content.set_valign(gtk::Align::Center);
-	let thumbnail = if on_image {
-		gdk_pixbuf::Pixbuf::from_file_at_scale(path, PENDING_TILE_SIZE - 12, 64, true).ok()
-	} else {
-		None
-	};
-	if let Some(pixbuf) = thumbnail {
-		let image = gtk::Picture::for_pixbuf(&pixbuf);
+	if let Some(pixbuf) = &preview {
+		let image = gtk::Picture::for_pixbuf(pixbuf);
 		image.set_content_fit(gtk::ContentFit::Contain);
 		image.set_can_shrink(true);
 		image.set_size_request(PENDING_TILE_SIZE - 12, 64);
@@ -2168,17 +2267,22 @@ fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path
 		image.set_valign(gtk::Align::Center);
 		pack_start(&content, &image, true, true, 0);
 	} else {
+		let preview_text = text_preview_text(path).or_else(|| hex_preview_text(path));
+		if let Some(text) = preview_text {
+			let text_label = gtk::Label::new(Some(&text));
+			text_label.set_widget_name("pending-file-preview-text");
+			text_label.set_halign(gtk::Align::Center);
+			text_label.set_xalign(0.0);
+			pack_start(&content, &text_label, false, false, 0);
+		}
 		let extension = path
 			.extension()
 			.map(|value| value.to_string_lossy().to_uppercase())
 			.unwrap_or_else(|| "FILE".to_string());
-		let icon_label = gtk::Label::new(Some(&format!("📎 {}", extension)));
+		let icon_label = gtk::Label::new(Some(&format!("📎 {} ({})", extension, format_size(size))));
+		icon_label.set_widget_name("pending-file-name");
 		icon_label.set_halign(gtk::Align::Center);
 		pack_start(&content, &icon_label, false, false, 0);
-		let size_label = gtk::Label::new(Some(&format_size(size)));
-		size_label.set_widget_name("pending-file-name");
-		size_label.set_halign(gtk::Align::Center);
-		pack_start(&content, &size_label, false, false, 0);
 	}
 	content.set_hexpand(true);
 	content.set_vexpand(true);
@@ -4317,7 +4421,8 @@ fn build_ui_and_run(
 		#pending-file-tile-image { border: 1px solid #B0B0B0; border-radius: 8px; padding: 4px; }\n\
 		#pending-file-name-row { background: #EEEEEE; border-radius: 4px; padding: 0 3px; }\n\
 		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); border-radius: 4px; padding: 0 3px; }\n\
-		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n",
+		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n\
+		#pending-file-preview-text { font-family: monospace; font-size: 7pt; color: #333; }\n",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
