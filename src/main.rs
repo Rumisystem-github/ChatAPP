@@ -363,8 +363,8 @@ struct App {
 	send_button: gtk::Button,
 	//送信待ちの添付ファイルと、その表示バー
 	pending_file_list: Vec<std::path::PathBuf>,
-	pending_file_bar: gtk::Box,
-	pending_file_label: gtk::Label,
+	pending_file_bar: gtk::ScrolledWindow,
+	pending_file_box: gtk::Grid,
 	//添付画像のキャッシュ(ファイルID→Pixbuf。失敗はNoneで覚えて再取得しない)
 	file_image_cache: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
 	file_image_fetching: HashSet<i64>,
@@ -1975,28 +1975,275 @@ fn format_size(size: u64) -> String {
 	}
 }
 
-fn refresh_pending_file_bar(app: &App) {
-	if app.pending_file_list.is_empty() {
-		app.pending_file_bar.set_visible(false);
+//送信待ちタイルの大きさ(正方形)
+const PENDING_TILE_SIZE: i32 = 104;
+
+//文字の表示幅。全角は2、半角は1として数える
+fn char_display_width(ch: char) -> usize {
+	let code = ch as u32;
+	if (0x1100..=0x115F).contains(&code)
+		|| (0x2E80..=0xA4CF).contains(&code)
+		|| (0xAC00..=0xD7A3).contains(&code)
+		|| (0xF900..=0xFAFF).contains(&code)
+		|| (0xFE30..=0xFE6F).contains(&code)
+		|| (0xFF00..=0xFF60).contains(&code)
+		|| (0x20000..=0x2FFFD).contains(&code)
+	{
+		2
+	} else {
+		1
+	}
+}
+
+//ファイル名ラベル。タイル幅に収まらない場合は自動スクロールする
+fn make_marquee_name_label(name: &str, on_image: bool) -> gtk::Label {
+	//表示できる幅(半角換算)。✕ボタンと余白を引いたタイル内幅に合わせる
+	const VISIBLE_WIDTH: usize = 8;
+	let label = gtk::Label::new(Some(name));
+	label.set_halign(gtk::Align::Start);
+	label.set_single_line_mode(true);
+	let _ = on_image;
+	label.set_widget_name("pending-file-name");
+	label.set_hexpand(true);
+	label.set_xalign(0.0);
+	//枠の中で縮める(自然幅ではみ出さないように)
+	label.set_ellipsize(pango::EllipsizeMode::End);
+	label.set_width_chars(1);
+
+	let name_chars: Vec<char> = name.chars().collect();
+	let total_width: usize = name_chars.iter().map(|ch| char_display_width(*ch)).sum();
+	if total_width > VISIBLE_WIDTH {
+		let mut text = String::new();
+		let mut width = 0;
+		for ch in &name_chars {
+			let char_width = char_display_width(*ch);
+			if width + char_width > VISIBLE_WIDTH {
+				break;
+			}
+			text.push(*ch);
+			width += char_width;
+		}
+		label.set_text(&text);
+		//末尾まで流れたら先頭へ戻る。両端で少し止まる
+		let label_weak = label.downgrade();
+		let tick = Rc::new(Cell::new(0usize));
+		glib::timeout_add_local(Duration::from_millis(220), move || {
+			let label = match label_weak.upgrade() {
+				Some(label) => label,
+				None => return glib::ControlFlow::Break,
+			};
+			//開始位置の候補は各文字の先頭。表示幅に収まる最大の開始位置まで流す
+			let mut start_list: Vec<usize> = Vec::new();
+			let mut width_from_start = total_width;
+			for (index, ch) in name_chars.iter().enumerate() {
+				if width_from_start <= VISIBLE_WIDTH {
+					start_list.push(index);
+					break;
+				}
+				start_list.push(index);
+				width_from_start -= char_display_width(*ch);
+			}
+			let cycle = start_list.len() + 6;
+			let phase = tick.get() % cycle;
+			tick.set(tick.get() + 1);
+			let start = start_list[phase.saturating_sub(3).min(start_list.len() - 1)];
+			let mut text = String::new();
+			let mut width = 0;
+			for ch in &name_chars[start..] {
+				let char_width = char_display_width(*ch);
+				if width + char_width > VISIBLE_WIDTH {
+					break;
+				}
+				text.push(*ch);
+				width += char_width;
+			}
+			label.set_text(&text);
+			glib::ControlFlow::Continue
+		});
+	}
+	label
+}
+
+//送信待ちファイル1件分の正方形タイル。
+//上:ファイル名(長ければ自動スクロール) 中央:内容のプレビュー。
+//画像は比率を変えず拡大してぼかしたものを背景に置き、
+//その上にプレビューを中央で重ねる
+fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path) -> gtk::Widget {
+	let name = path
+		.file_name()
+		.map(|value| value.to_string_lossy().to_string())
+		.unwrap_or_else(|| path.display().to_string());
+	let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+	let mimetype = net::guess_mimetype(path);
+
+	//背景用のぼかし画像。比率は変えずタイルを覆う大きさにして、
+	//一度小さくしてから拡大することでぼかす
+	let background = if mimetype.starts_with("image/") {
+		gdk_pixbuf::Pixbuf::file_info(path).and_then(|(_, width, height)| {
+			if width <= 0 || height <= 0 {
+				return None;
+			}
+			let ratio = f64::max(
+				PENDING_TILE_SIZE as f64 / width as f64,
+				PENDING_TILE_SIZE as f64 / height as f64,
+			);
+			let cover_width = (width as f64 * ratio).ceil() as i32;
+			let cover_height = (height as f64 * ratio).ceil() as i32;
+			gdk_pixbuf::Pixbuf::from_file_at_scale(path, cover_width, cover_height, false)
+				.ok()
+				.and_then(|pixbuf| {
+					pixbuf.scale_simple(
+						(cover_width / 8).max(1),
+						(cover_height / 8).max(1),
+						gdk_pixbuf::InterpType::Bilinear,
+					)
+				})
+				.and_then(|pixbuf| {
+					pixbuf.scale_simple(
+						cover_width,
+						cover_height,
+						gdk_pixbuf::InterpType::Bilinear,
+					)
+				})
+		})
+	} else {
+		None
+	};
+	let on_image = background.is_some();
+
+	//タイル本体はオーバーレイ。背景・中央プレビュー・ファイル名を重ねる
+	let tile = gtk::Overlay::new();
+	tile.set_widget_name(if on_image {
+		"pending-file-tile-image"
+	} else {
+		"pending-file-tile"
+	});
+	tile.set_size_request(PENDING_TILE_SIZE, PENDING_TILE_SIZE);
+	//正方形を保つ(縦に伸びない)
+	tile.set_hexpand(false);
+	tile.set_vexpand(false);
+	tile.set_valign(gtk::Align::Start);
+	tile.set_overflow(gtk::Overflow::Hidden);
+	tile.set_tooltip_text(Some(&format!("{} ({})", name, format_size(size))));
+
+	match background {
+		Some(pixbuf) => {
+			let picture = gtk::Picture::for_pixbuf(&pixbuf);
+			picture.set_content_fit(gtk::ContentFit::Cover);
+			picture.set_size_request(PENDING_TILE_SIZE, PENDING_TILE_SIZE);
+			tile.set_child(Some(&picture));
+		}
+		None => {
+			let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
+			base.set_size_request(PENDING_TILE_SIZE, PENDING_TILE_SIZE);
+			tile.set_child(Some(&base));
+		}
+	}
+
+	//前景はグリッドで揃える(1列目:ファイル名、2列目:プレビュー)
+	let foreground = gtk::Grid::new();
+	foreground.set_hexpand(true);
+	foreground.set_vexpand(true);
+	foreground.set_row_spacing(2);
+	foreground.set_margin_top(4);
+	foreground.set_margin_bottom(4);
+	foreground.set_margin_start(4);
+	foreground.set_margin_end(4);
+
+	//中央のプレビュー。画像は縮小表示、それ以外は拡張子とサイズ
+	let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
+	content.set_halign(gtk::Align::Center);
+	content.set_valign(gtk::Align::Center);
+	let thumbnail = if on_image {
+		gdk_pixbuf::Pixbuf::from_file_at_scale(path, PENDING_TILE_SIZE - 12, 64, true).ok()
+	} else {
+		None
+	};
+	if let Some(pixbuf) = thumbnail {
+		let image = gtk::Picture::for_pixbuf(&pixbuf);
+		image.set_content_fit(gtk::ContentFit::Contain);
+		image.set_can_shrink(true);
+		image.set_size_request(PENDING_TILE_SIZE - 12, 64);
+		image.set_halign(gtk::Align::Center);
+		image.set_valign(gtk::Align::Center);
+		pack_start(&content, &image, true, true, 0);
+	} else {
+		let extension = path
+			.extension()
+			.map(|value| value.to_string_lossy().to_uppercase())
+			.unwrap_or_else(|| "FILE".to_string());
+		let icon_label = gtk::Label::new(Some(&format!("📎 {}", extension)));
+		icon_label.set_halign(gtk::Align::Center);
+		pack_start(&content, &icon_label, false, false, 0);
+		let size_label = gtk::Label::new(Some(&format_size(size)));
+		size_label.set_widget_name("pending-file-name");
+		size_label.set_halign(gtk::Align::Center);
+		pack_start(&content, &size_label, false, false, 0);
+	}
+	content.set_hexpand(true);
+	content.set_vexpand(true);
+	foreground.attach(&content, 0, 1, 1, 1);
+
+	//ファイル名の先頭に✕ボタン(このファイルだけ外す)。タイル上部に重ねる
+	let name_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+	name_row.set_widget_name(if on_image {
+		"pending-file-name-row-on-image"
+	} else {
+		"pending-file-name-row"
+	});
+	//枠の横幅は親(タイル)の内幅いっぱいに揃える
+	name_row.set_hexpand(true);
+	name_row.set_halign(gtk::Align::Fill);
+	name_row.set_valign(gtk::Align::Start);
+	let remove_button = gtk::Button::with_label("✕");
+	remove_button.set_has_frame(false);
+	remove_button.set_tooltip_text(Some("この添付を外す"));
+	let app_remove = app.clone();
+	remove_button.connect_clicked(move |_| {
+		{
+			let mut borrowed = app_remove.borrow_mut();
+			if index < borrowed.pending_file_list.len() {
+				borrowed.pending_file_list.remove(index);
+			}
+		}
+		refresh_pending_file_bar(&app_remove);
+	});
+	pack_start(&name_row, &remove_button, false, false, 0);
+	pack_start(
+		&name_row,
+		&make_marquee_name_label(&name, on_image),
+		false,
+		false,
+		0,
+	);
+	foreground.attach(&name_row, 0, 0, 1, 1);
+	tile.add_overlay(&foreground);
+
+	tile.upcast::<gtk::Widget>()
+}
+
+//送信待ちバーを横スクロールのタイル列として作り直す
+fn refresh_pending_file_bar(app: &SharedApp) {
+	let (path_list, pending_file_box, pending_file_bar) = {
+		let borrowed = app.borrow();
+		(
+			borrowed.pending_file_list.clone(),
+			borrowed.pending_file_box.clone(),
+			borrowed.pending_file_bar.clone(),
+		)
+	};
+	for child in children_of(&pending_file_box) {
+		pending_file_box.remove(&child);
+	}
+	if path_list.is_empty() {
+		pending_file_bar.set_visible(false);
 		return;
 	}
-	let mut name_list: Vec<String> = Vec::new();
-	let mut total_size: u64 = 0;
-	for path in &app.pending_file_list {
-		name_list.push(
-			path.file_name()
-				.map(|name| name.to_string_lossy().to_string())
-				.unwrap_or_else(|| path.display().to_string()),
-		);
-		total_size += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+	for (index, path) in path_list.iter().enumerate() {
+		let tile = build_pending_file_tile(app, index, path);
+		pending_file_box.attach(&tile, index as i32, 0, 1, 1);
 	}
-	app.pending_file_label.set_text(&format!(
-		"📎 {} ({}個、合計{})",
-		name_list.join(", "),
-		app.pending_file_list.len(),
-		format_size(total_size)
-	));
-	app.pending_file_bar.set_visible(true);
+	pending_file_bar.set_visible(true);
 }
 
 //添付ファイルを選んで送信待ちに入れる
@@ -2035,8 +2282,8 @@ fn choose_attach_files(app: &SharedApp) {
 					}
 				}
 			}
-			refresh_pending_file_bar(&borrowed);
 		}
+		refresh_pending_file_bar(&app_clone);
 		dialog.destroy();
 	});
 	dialog.show();
@@ -2064,11 +2311,8 @@ fn on_send(app: &SharedApp) {
 		return;
 	}
 	set_entry_text(&app.borrow().entry, "");
-	{
-		let mut borrowed = app.borrow_mut();
-		borrowed.pending_file_list.clear();
-		refresh_pending_file_bar(&borrowed);
-	}
+	app.borrow_mut().pending_file_list.clear();
+	refresh_pending_file_bar(app);
 	let file_name_list: Vec<String> = file_list
 		.iter()
 		.map(|path| {
@@ -3304,8 +3548,8 @@ fn handle_job(app: &SharedApp, job: Job) {
 					let mut restored = file_list;
 					restored.append(&mut borrowed.pending_file_list);
 					borrowed.pending_file_list = restored;
-					refresh_pending_file_bar(&borrowed);
 				}
+				refresh_pending_file_bar(app);
 				show_error(&app.borrow(), &detail);
 			}
 		},
@@ -4067,7 +4311,13 @@ fn build_ui_and_run(
 		#left-list row:selected label { color: #000; font-weight: bold; }\n\
 		#message-row-editing { background: #FFF8DC; }\n\
 		#entry-scroll { border: 1px solid #B0B0B0; border-radius: 6px; background: #FFF; }\n\
-		#entry-placeholder { color: #888; }\n",
+		#entry-placeholder { color: #888; }\n\
+		#pending-file-tile { border: 1px solid #B0B0B0; border-radius: 8px; background: #FAFAFA; padding: 4px; }\n\
+		#pending-file-name { font-size: 9pt; color: #555; }\n\
+		#pending-file-tile-image { border: 1px solid #B0B0B0; border-radius: 8px; padding: 4px; }\n\
+		#pending-file-name-row { background: #EEEEEE; border-radius: 4px; padding: 0 3px; }\n\
+		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); border-radius: 4px; padding: 0 3px; }\n\
+		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
@@ -4248,17 +4498,16 @@ fn build_ui_and_run(
 	pack_start(&entry_hbox, &entry_scroll, true, true, 0);
 	pack_start(&entry_hbox, &send_button, false, false, 0);
 	//送信待ちの添付ファイル表示バー(入力欄の上)
-	let pending_file_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-	pending_file_bar.set_margin_start(8);
-	pending_file_bar.set_margin_end(8);
-	pending_file_bar.set_margin_top(6);
-	let pending_file_label = gtk::Label::new(None);
-	pending_file_label.set_halign(gtk::Align::Start);
-	pending_file_label.set_ellipsize(pango::EllipsizeMode::End);
-	let pending_file_clear_button = gtk::Button::with_label("✕");
-	pending_file_clear_button.set_has_frame(false);
-	pack_start(&pending_file_bar, &pending_file_label, true, true, 0);
-	pack_start(&pending_file_bar, &pending_file_clear_button, false, false, 0);
+	let pending_file_box = gtk::Grid::new();
+	pending_file_box.set_column_spacing(8);
+	pending_file_box.set_valign(gtk::Align::Start);
+	pending_file_box.set_margin_start(8);
+	pending_file_box.set_margin_end(8);
+	pending_file_box.set_margin_top(6);
+	pending_file_box.set_margin_bottom(2);
+	let pending_file_bar = gtk::ScrolledWindow::new();
+	pending_file_bar.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+	pending_file_bar.set_child(Some(&pending_file_box));
 	pending_file_bar.set_visible(false);
 	pack_start(&chat_pane, &pending_file_bar, false, false, 0);
 	pack_start(&chat_pane, &entry_hbox, false, false, 0);
@@ -4291,7 +4540,7 @@ fn build_ui_and_run(
 		send_button: send_button.clone(),
 		pending_file_list: Vec::new(),
 		pending_file_bar: pending_file_bar.clone(),
-		pending_file_label: pending_file_label.clone(),
+		pending_file_box: pending_file_box.clone(),
 		file_image_cache: HashMap::new(),
 		file_image_fetching: HashSet::new(),
 		self_icon,
@@ -4364,12 +4613,6 @@ fn build_ui_and_run(
 	window.add_controller(press_controller);
 	let app_send = app.clone();
 	send_button.connect_clicked(move |_| on_send(&app_send));
-	let app_attach_clear = app.clone();
-	pending_file_clear_button.connect_clicked(move |_| {
-		let mut borrowed = app_attach_clear.borrow_mut();
-		borrowed.pending_file_list.clear();
-		refresh_pending_file_bar(&borrowed);
-	});
 	let app_key = app.clone();
 	let key_controller = gtk::EventControllerKey::new();
 	//TextView自身のキー処理より先に拾う(Enter送信・上矢印編集・Escキャンセル用)。
