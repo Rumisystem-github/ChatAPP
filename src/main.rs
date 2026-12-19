@@ -1356,8 +1356,14 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 		match state {
 			ImageState::Ready(pixbuf) => {
 				let scaled = scale_attach_pixbuf(&pixbuf);
-				let image = make_icon_image(&scaled);
+				//GtkImageはpixel_sizeで正方形になるため、比率どおりの
+				//大きさになるPictureを使う
+				let image = gtk::Picture::for_pixbuf(&scaled);
+				image.set_content_fit(gtk::ContentFit::Contain);
+				image.set_can_shrink(true);
+				image.set_size_request(scaled.width(), scaled.height());
 				image.set_halign(gtk::Align::Start);
+				image.set_valign(gtk::Align::Start);
 				image.set_tooltip_text(Some(&file.url));
 				//クリックで元のURLをブラウザで開く
 				let window_weak = app.borrow().window.downgrade();
@@ -4973,7 +4979,7 @@ fn build_ui_and_run(
 	}
 	refresh_dm_list(&app);
 	refresh_group_list(&app);
-	window.present();
+window.present();
 	app.borrow().rebuild_member_icons();
 	app.borrow().rebuild_left_list();
 	main_loop.run();
