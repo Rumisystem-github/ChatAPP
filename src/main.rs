@@ -1354,27 +1354,127 @@ fn extension_from_mimetype(mimetype: &str) -> &'static str {
 //添付ファイルの原本をダウンロードして指定パスへ書く(別スレッド)。
 //完了したらon_done(成功したか)をメインスレッドで呼ぶ
 fn download_file_to(url: String, path: std::path::PathBuf, on_done: impl Fn(bool) + 'static) {
-	//完了はチャネルで受け取り、timeoutで拾う
-	let (sender, receiver) = channel::<bool>();
-	std::thread::spawn(move || {
-		let ok = match net::http_get_url(&url) {
+	download_bytes(url, move |data| {
+		let ok = match data {
 			Some(data) => std::fs::write(&path, data).is_ok(),
 			None => false,
 		};
-		let _ = sender.send(ok);
+		on_done(ok);
+	});
+}
+
+//原本をダウンロードしてバイト列で受け取る(別スレッド)
+fn download_bytes(url: String, on_done: impl Fn(Option<Vec<u8>>) + 'static) {
+	//完了はチャネルで受け取り、timeoutで拾う
+	let (sender, receiver) = channel::<Option<Vec<u8>>>();
+	std::thread::spawn(move || {
+		let _ = sender.send(net::http_get_url(&url));
 	});
 	glib::timeout_add_local(Duration::from_millis(100), move || {
 		match receiver.try_recv() {
-			Ok(ok) => {
-				on_done(ok);
+			Ok(data) => {
+				on_done(data);
 				glib::ControlFlow::Break
 			}
 			Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
 			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-				on_done(false);
+				on_done(None);
 				glib::ControlFlow::Break
 			}
 		}
+	});
+}
+
+//バイナリの16進ダンプ(オフセット・大文字16進数・ASCII)
+fn hex_dump_text(data: &[u8]) -> String {
+	let mut out = String::new();
+	for (index, chunk) in data.chunks(16).enumerate() {
+		out.push_str(&format!("{:08X}  ", index * 16));
+		for i in 0..16 {
+			if i == 8 {
+				out.push(' ');
+			}
+			match chunk.get(i) {
+				Some(byte) => out.push_str(&format!("{:02X} ", byte)),
+				None => out.push_str("   "),
+			}
+		}
+		out.push_str(" |");
+		for byte in chunk {
+			out.push(if (0x20..0x7F).contains(byte) {
+				*byte as char
+			} else {
+				'.'
+			});
+		}
+		out.push_str("|\n");
+	}
+	out
+}
+
+//バイナリ/テキストビュワー。テキストとして読めればテキスト、
+//そうでなければ16進ダンプを表示する
+fn open_binary_viewer(app: &SharedApp, file: &AttachFile) {
+	let text_view = gtk::TextView::new();
+	text_view.set_editable(false);
+	text_view.set_cursor_visible(false);
+	text_view.set_monospace(true);
+	text_view.buffer().set_text("読み込み中…");
+	let scroll = gtk::ScrolledWindow::new();
+	scroll.set_hexpand(true);
+	scroll.set_vexpand(true);
+	scroll.set_child(Some(&text_view));
+	open_file_viewer(app, file, &scroll.upcast::<gtk::Widget>());
+
+	let buffer = text_view.buffer();
+	download_bytes(file.url.clone(), move |data| {
+		let text = match data {
+			Some(data) => match std::str::from_utf8(&data) {
+				Ok(text)
+					if text.chars().any(|ch| {
+						ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t'
+					}) == false =>
+				{
+					text.to_string()
+				}
+				_ => hex_dump_text(&data),
+			},
+			None => "読み込みに失敗しました(16MiBを超えるファイルは表示できません)".to_string(),
+		};
+		buffer.set_text(&text);
+	});
+}
+
+//動画ビュワー。一時ファイルへダウンロードしてGtkVideoで再生する
+fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
+	let label = gtk::Label::new(Some("読み込み中…"));
+	label.set_hexpand(true);
+	label.set_vexpand(true);
+	let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	pack_start(&container, &label, true, true, 0);
+	open_file_viewer(app, file, &container.clone().upcast::<gtk::Widget>());
+
+	let dir = std::env::temp_dir().join("rumichat-viewer");
+	if std::fs::create_dir_all(&dir).is_err() {
+		label.set_text("読み込みに失敗しました");
+		return;
+	}
+	let path = dir.join(format!(
+		"file-{}.{}",
+		file.id,
+		extension_from_mimetype(&file.mimetype)
+	));
+	download_file_to(file.url.clone(), path.clone(), move |ok| {
+		if ok == false {
+			label.set_text("読み込みに失敗しました(16MiBを超えるファイルは表示できません)");
+			return;
+		}
+		let video = gtk::Video::for_filename(Some(&path));
+		video.set_autoplay(true);
+		video.set_hexpand(true);
+		video.set_vexpand(true);
+		container.remove(&label);
+		pack_start(&container, &video, true, true, 0);
 	});
 }
 
@@ -1696,7 +1796,7 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 			glib::Propagation::Stop
 		});
 	}
-	match head_text {
+	let widget = match head_text {
 		Some(text) => {
 			let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
 			let preview_label = gtk::Label::new(Some(&text));
@@ -1708,7 +1808,22 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 			vbox.upcast::<gtk::Widget>()
 		}
 		None => label.upcast::<gtk::Widget>(),
+	};
+	//クリックでアプリ内ビュワーを開く(動画/バイナリ・テキスト)
+	if file.url.is_empty() == false {
+		let app_viewer = app.clone();
+		let file_viewer = file.clone();
+		let click = gtk::GestureClick::new();
+		click.connect_released(move |_, _, _, _| {
+			if file_viewer.mimetype.starts_with("video/") {
+				open_video_viewer(&app_viewer, &file_viewer);
+			} else {
+				open_binary_viewer(&app_viewer, &file_viewer);
+			}
+		});
+		widget.add_controller(click);
 	}
+	widget
 }
 
 //行の添付表示を作り直す(画像取得完了時)
