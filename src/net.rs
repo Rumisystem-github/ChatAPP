@@ -430,6 +430,31 @@ pub fn http_request_typed(
 	content_type: &str,
 	timeout_sec: u64,
 ) -> Option<HttpResponse> {
+	http_request_limited(
+		base_url,
+		method,
+		path,
+		body,
+		extra_header_list,
+		content_type,
+		timeout_sec,
+		None,
+	)
+}
+
+//max_body_lenを指定すると、応答本文がその長さに達した時点で読み取りを止めて
+//切り詰めた本文を返す(先頭だけ欲しい場合用)
+#[allow(clippy::too_many_arguments)]
+fn http_request_limited(
+	base_url: &str,
+	method: &str,
+	path: &str,
+	body: Option<&[u8]>,
+	extra_header_list: &[String],
+	content_type: &str,
+	timeout_sec: u64,
+	max_body_len: Option<usize>,
+) -> Option<HttpResponse> {
 	let (tls, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
 		(true, rest)
 	} else {
@@ -483,7 +508,12 @@ pub fn http_request_typed(
 			Ok(0) => break,
 			Ok(count) => {
 				raw.extend_from_slice(&buf[..count]);
-				if raw.len() > 16 * 1024 * 1024 {
+				if let Some(max_body_len) = max_body_len {
+					//ヘッダー分を見込んで少し余分に読んだら止める
+					if raw.len() > max_body_len + 8192 {
+						break;
+					}
+				} else if raw.len() > 16 * 1024 * 1024 {
 					return None;
 				}
 			}
@@ -515,6 +545,9 @@ pub fn http_request_typed(
 	}
 	if chunked {
 		body_data = decode_chunked(&body_data);
+	}
+	if let Some(max_body_len) = max_body_len {
+		body_data.truncate(max_body_len);
 	}
 	Some(HttpResponse {
 		status,
@@ -568,6 +601,41 @@ pub fn http_get_url(url: &str) -> Option<Vec<u8>> {
 			continue;
 		}
 		if response.status == 200 {
+			return Some(response.body);
+		}
+		return None;
+	}
+	None
+}
+
+//任意URLの先頭max_lenバイトだけGETする(バイナリプレビュー用)。
+//Rangeで要求し、無視されても読み取りを打ち切る
+pub fn http_get_url_head(url: &str, max_len: usize) -> Option<Vec<u8>> {
+	let mut current = url.to_string();
+	for _ in 0..6 {
+		let (base, path) = split_url(&current)?;
+		let header_list = vec![format!("Range: bytes=0-{}", max_len.saturating_sub(1))];
+		let response = http_request_limited(
+			&base,
+			"GET",
+			&path,
+			None,
+			&header_list,
+			"application/rsdf",
+			10,
+			Some(max_len),
+		)?;
+		if [301, 302, 303, 307, 308].contains(&response.status) {
+			match response.location {
+				Some(location) if location.starts_with("http") => current = location,
+				Some(location) if location.starts_with('/') => {
+					current = format!("{}{}", base, location)
+				}
+				_ => return None,
+			}
+			continue;
+		}
+		if response.status == 200 || response.status == 206 {
 			return Some(response.body);
 		}
 		return None;
