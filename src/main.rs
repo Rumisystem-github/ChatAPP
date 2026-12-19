@@ -1504,7 +1504,7 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 	pack_start(&container, &label, true, true, 0);
 	open_file_viewer(app, file, &container.clone().upcast::<gtk::Widget>());
 
-	let dir = std::env::temp_dir().join("rumichat-viewer");
+	let dir = net::cache_dir().join("viewer");
 	if std::fs::create_dir_all(&dir).is_err() {
 		label.set_text("読み込みに失敗しました");
 		return;
@@ -1554,8 +1554,8 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 //上に「保存」「既定のアプリで開く」ボタンを付ける
 //ビュワー用の一時ファイルパス
 fn viewer_temp_path(file: &AttachFile) -> std::path::PathBuf {
-	std::env::temp_dir()
-		.join("rumichat-viewer")
+	net::cache_dir()
+		.join("viewer")
 		.join(format!(
 			"file-{}.{}",
 			file.id,
@@ -1640,7 +1640,7 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 			gtk::show_uri(Some(&window_open), &uri, gdk::CURRENT_TIME);
 			return;
 		}
-		let dir = std::env::temp_dir().join("rumichat-viewer");
+		let dir = net::cache_dir().join("viewer");
 		if std::fs::create_dir_all(&dir).is_err() {
 			return;
 		}
@@ -1878,7 +1878,7 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 						std::thread::spawn(move || {
 							let data = if is_video {
 								//動画は一時ファイルへ落として先頭フレームを取る
-								let dir = std::env::temp_dir().join("rumichat-viewer");
+								let dir = net::cache_dir().join("viewer");
 								let _ = std::fs::create_dir_all(&dir);
 								let path = dir.join(format!("file-{}", file_id));
 								match net::http_get_url(&url) {
@@ -3098,7 +3098,7 @@ fn paste_clipboard_image(app: &SharedApp) -> bool {
 			_ => return,
 		};
 		//PNGとして一時ファイルへ保存し、そのパスを添付待ちに入れる
-		let dir = std::env::temp_dir().join("rumichat-paste");
+		let dir = net::cache_dir().join("paste");
 		if std::fs::create_dir_all(&dir).is_err() {
 			return;
 		}
@@ -5737,10 +5737,8 @@ fn build_ui_and_run(
 	app.borrow().rebuild_member_icons();
 	app.borrow().rebuild_left_list();
 	main_loop.run();
-	//終了時にダウンロードした添付ファイル等の一時ファイルを抹消する
-	for dir_name in ["rumichat-viewer", "rumichat-paste"] {
-		let _ = std::fs::remove_dir_all(std::env::temp_dir().join(dir_name));
-	}
+	//終了時に貼り付け画像だけ抹消する(添付キャッシュは次回も使う)
+	let _ = std::fs::remove_dir_all(net::cache_dir().join("paste"));
 }
 
 fn open_dm_by_uid(app: &SharedApp) {
