@@ -1945,6 +1945,8 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 					}
 				});
 				image.add_controller(click);
+				//クリックできる場所は指カーソルにする
+				image.set_cursor_from_name(Some("pointer"));
 				if is_video {
 					//再生マークを重ねる
 					let overlay = gtk::Overlay::new();
@@ -2042,6 +2044,9 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 	};
 	//クリック判定が横に伸びないよう内容幅に留める
 	widget.set_halign(gtk::Align::Start);
+	if file.url.is_empty() == false {
+		widget.set_cursor_from_name(Some("pointer"));
+	}
 	//クリックでアプリ内ビュワーを開く(動画/バイナリ・テキスト)
 	if file.url.is_empty() == false {
 		let app_viewer = app.clone();
