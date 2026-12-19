@@ -233,7 +233,9 @@ enum Job {
 	GroupUserList(i64, u64, ApiResult),
 	History(u64, i64, bool, ApiResult),
 	MessageDetail(i64, ApiResult),
-	Send(i64, ApiResult),
+	Send(i64, Vec<std::path::PathBuf>, ApiResult),
+	UploadProgress(i64, u64, u64),
+	FileImage(i64, Option<Vec<u8>>),
 	Edit(i64, i64, String, String, ApiResult),
 	Delete(ApiResult),
 	DmOpen(ApiResult),
@@ -271,6 +273,34 @@ struct GroupUserEntry {
 	is_online: bool,
 }
 
+//メッセージの添付ファイル1件(FILEの要素)
+#[derive(Clone)]
+struct AttachFile {
+	id: i64,
+	number: i64,
+	mimetype: String,
+	url: String,
+}
+
+fn parse_attach_file_list(message: &Value) -> Vec<AttachFile> {
+	let mut list = Vec::new();
+	if let Some(array) = message.get("FILE").and_then(|value| value.as_array()) {
+		for item in array {
+			if let Some(id) = value_i64(item.get("ID")) {
+				list.push(AttachFile {
+					id,
+					number: value_i64(item.get("NUMBER")).unwrap_or(0),
+					mimetype: value_text(item.get("MIMETYPE"))
+						.unwrap_or_else(|| "application/octet-stream".to_string()),
+					url: value_text(item.get("URL")).unwrap_or_default(),
+				});
+			}
+		}
+	}
+	list.sort_by_key(|file| file.number);
+	list
+}
+
 struct MessageRow {
 	message_id: i64,
 	user_id: i64,
@@ -281,6 +311,8 @@ struct MessageRow {
 	date_text: String,
 	head: gtk::Label,
 	body: gtk::Label,
+	file_list: Vec<AttachFile>,
+	file_box: gtk::Box,
 	icon: gtk::Image,
 	dummy_token: i64,
 	edit_pending: bool,
@@ -329,6 +361,13 @@ struct App {
 	//候補選択の上下キーを送信・編集操作と取り違えないため
 	entry_preedit_active: Rc<Cell<bool>>,
 	send_button: gtk::Button,
+	//送信待ちの添付ファイルと、その表示バー
+	pending_file_list: Vec<std::path::PathBuf>,
+	pending_file_bar: gtk::Box,
+	pending_file_label: gtk::Label,
+	//添付画像のキャッシュ(ファイルID→Pixbuf。失敗はNoneで覚えて再取得しない)
+	file_image_cache: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
+	file_image_fetching: HashSet<i64>,
 	self_icon: gtk::Image,
 	self_name: gtk::Label,
 	home_dm_entry: gtk::Entry,
@@ -1264,6 +1303,130 @@ fn make_label_selectable(label: &gtk::Label, app: &SharedApp) {
 	label.add_controller(press_controller);
 }
 
+//添付画像の表示サイズ上限
+const ATTACH_IMAGE_MAX_WIDTH: i32 = 480;
+const ATTACH_IMAGE_MAX_HEIGHT: i32 = 360;
+
+fn scale_attach_pixbuf(pixbuf: &gdk_pixbuf::Pixbuf) -> gdk_pixbuf::Pixbuf {
+	let width = pixbuf.width();
+	let height = pixbuf.height();
+	if width <= ATTACH_IMAGE_MAX_WIDTH && height <= ATTACH_IMAGE_MAX_HEIGHT {
+		return pixbuf.clone();
+	}
+	let ratio = f64::min(
+		ATTACH_IMAGE_MAX_WIDTH as f64 / width as f64,
+		ATTACH_IMAGE_MAX_HEIGHT as f64 / height as f64,
+	);
+	let new_width = ((width as f64 * ratio) as i32).max(1);
+	let new_height = ((height as f64 * ratio) as i32).max(1);
+	pixbuf
+		.scale_simple(new_width, new_height, gdk_pixbuf::InterpType::Bilinear)
+		.unwrap_or_else(|| pixbuf.clone())
+}
+
+//添付ファイル1件分の表示部品。画像は取得して表示し、それ以外はリンクにする
+fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
+	let is_image = file.mimetype.starts_with("image/") && file.url.is_empty() == false;
+	if is_image {
+		enum ImageState {
+			Ready(gdk_pixbuf::Pixbuf),
+			Failed,
+			Loading,
+		}
+		let state = {
+			let mut borrowed = app.borrow_mut();
+			match borrowed.file_image_cache.get(&file.id) {
+				Some(Some(pixbuf)) => ImageState::Ready(pixbuf.clone()),
+				Some(None) => ImageState::Failed,
+				None => {
+					if borrowed.file_image_fetching.contains(&file.id) == false {
+						borrowed.file_image_fetching.insert(file.id);
+						let sender = borrowed.job_sender.clone();
+						let file_id = file.id;
+						let url = file.url.clone();
+						std::thread::spawn(move || {
+							let data = net::http_get_url(&url);
+							let _ = sender.send(Job::FileImage(file_id, data));
+						});
+					}
+					ImageState::Loading
+				}
+			}
+		};
+		match state {
+			ImageState::Ready(pixbuf) => {
+				let scaled = scale_attach_pixbuf(&pixbuf);
+				let image = make_icon_image(&scaled);
+				image.set_halign(gtk::Align::Start);
+				image.set_tooltip_text(Some(&file.url));
+				//クリックで元のURLをブラウザで開く
+				let window_weak = app.borrow().window.downgrade();
+				let url = file.url.clone();
+				let click = gtk::GestureClick::new();
+				click.connect_released(move |_, _, _, _| {
+					if let Some(window) = window_weak.upgrade() {
+						gtk::show_uri(Some(&window), &url, gdk::CURRENT_TIME);
+					}
+				});
+				image.add_controller(click);
+				return image.upcast::<gtk::Widget>();
+			}
+			ImageState::Loading => {
+				let label = gtk::Label::new(Some("🖼 画像を読み込み中…"));
+				label.set_halign(gtk::Align::Start);
+				return label.upcast::<gtk::Widget>();
+			}
+			ImageState::Failed => {}
+		}
+	}
+
+	//画像以外(と画像取得失敗時)はリンク表示
+	let label = gtk::Label::new(None);
+	label.set_halign(gtk::Align::Start);
+	label.set_wrap(true);
+	label.set_wrap_mode(pango::WrapMode::WordChar);
+	make_label_selectable(&label, app);
+	let text = format!("📎 ファイル ({})", file.mimetype);
+	if file.url.is_empty() {
+		set_selectable_label_text(&label, &text);
+	} else {
+		set_selectable_label_markup(
+			&label,
+			&format!(
+				"<a href=\"{}\">{}</a>",
+				glib::markup_escape_text(&file.url),
+				glib::markup_escape_text(&text)
+			),
+		);
+		let window_weak = app.borrow().window.downgrade();
+		label.connect_activate_link(move |_, uri| {
+			if let Some(window) = window_weak.upgrade() {
+				gtk::show_uri(Some(&window), uri, gdk::CURRENT_TIME);
+			}
+			glib::Propagation::Stop
+		});
+	}
+	label.upcast::<gtk::Widget>()
+}
+
+//行の添付表示を作り直す(画像取得完了時)
+fn refresh_row_files(app: &SharedApp, row_index: usize) {
+	let (file_list, file_box) = {
+		let borrowed = app.borrow();
+		match borrowed.rows.get(row_index) {
+			Some(row) => (row.file_list.clone(), row.file_box.clone()),
+			None => return,
+		}
+	};
+	for child in children_of(&file_box) {
+		file_box.remove(&child);
+	}
+	for file in &file_list {
+		let widget = build_attach_widget(app, file);
+		pack_start(&file_box, &widget, false, false, 0);
+	}
+}
+
 fn make_message_row(
 	app: &SharedApp,
 	message_id: i64,
@@ -1271,6 +1434,7 @@ fn make_message_row(
 	text: &str,
 	create_at: &str,
 	dummy_token: i64,
+	file_list: Vec<AttachFile>,
 ) -> MessageRow {
 	let (pixbuf, head_text) = {
 		let borrowed = app.borrow();
@@ -1333,8 +1497,17 @@ fn make_message_row(
 			}
 		}
 	});
+	if text.is_empty() {
+		body.set_visible(false);
+	}
+	let file_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	for file in &file_list {
+		let widget = build_attach_widget(app, file);
+		pack_start(&file_box, &widget, false, false, 0);
+	}
 	pack_start(&vbox, &head, false, false, 0);
 	pack_start(&vbox, &body, false, false, 0);
+	pack_start(&vbox, &file_box, false, false, 0);
 	let icon = make_icon_image(&pixbuf);
 	icon.set_valign(gtk::Align::Start);
 	pack_start(&hbox, &icon, false, false, 0);
@@ -1423,6 +1596,8 @@ fn make_message_row(
 		date_text: row_date_text(create_at, dummy_token),
 		head,
 		body,
+		file_list,
+		file_box,
 		icon,
 		dummy_token,
 		edit_pending: false,
@@ -1533,7 +1708,8 @@ fn insert_message_value(app: &SharedApp, message: &Value) -> bool {
 		Some(new_text) => new_text,
 		None => text,
 	};
-	let row = make_message_row(app, message_id, user_id, &text, &create_at, 0);
+	let file_list = parse_attach_file_list(message);
+	let row = make_message_row(app, message_id, user_id, &text, &create_at, 0, file_list);
 	insert_row_sorted(app, row);
 	handle_dummy_for_message(app, message_id, user_id);
 	true
@@ -1598,7 +1774,12 @@ fn handle_dummy_for_message(app: &SharedApp, message_id: i64, user_id: i64) {
 	}
 }
 
-fn add_dummy_message(app: &SharedApp, room_id: i64, text: &str) -> i64 {
+fn add_dummy_message(
+	app: &SharedApp,
+	room_id: i64,
+	text: &str,
+	file_name_list: &[String],
+) -> i64 {
 	let token = {
 		let mut borrowed = app.borrow_mut();
 		let token = borrowed.dummy_token_next;
@@ -1615,7 +1796,14 @@ fn add_dummy_message(app: &SharedApp, room_id: i64, text: &str) -> i64 {
 		token
 	};
 	let self_user_id = app.borrow().self_user_id;
-	let row = make_message_row(app, 0, self_user_id, text, "", token);
+	let mut display_text = text.to_string();
+	for name in file_name_list {
+		if display_text.is_empty() == false {
+			display_text.push('\n');
+		}
+		display_text.push_str(&format!("📎 {}", name));
+	}
+	let row = make_message_row(app, 0, self_user_id, &display_text, "", token, Vec::new());
 	{
 		let mut borrowed = app.borrow_mut();
 		borrowed.msg_list.append(&row.row);
@@ -1775,36 +1963,151 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 	load_history(app, true);
 }
 
+fn format_size(size: u64) -> String {
+	if size >= 1024 * 1024 * 1024 {
+		format!("{:.1}GiB", size as f64 / (1024.0 * 1024.0 * 1024.0))
+	} else if size >= 1024 * 1024 {
+		format!("{:.1}MiB", size as f64 / (1024.0 * 1024.0))
+	} else if size >= 1024 {
+		format!("{:.1}KiB", size as f64 / 1024.0)
+	} else {
+		format!("{}B", size)
+	}
+}
+
+fn refresh_pending_file_bar(app: &App) {
+	if app.pending_file_list.is_empty() {
+		app.pending_file_bar.set_visible(false);
+		return;
+	}
+	let mut name_list: Vec<String> = Vec::new();
+	let mut total_size: u64 = 0;
+	for path in &app.pending_file_list {
+		name_list.push(
+			path.file_name()
+				.map(|name| name.to_string_lossy().to_string())
+				.unwrap_or_else(|| path.display().to_string()),
+		);
+		total_size += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+	}
+	app.pending_file_label.set_text(&format!(
+		"📎 {} ({}個、合計{})",
+		name_list.join(", "),
+		app.pending_file_list.len(),
+		format_size(total_size)
+	));
+	app.pending_file_bar.set_visible(true);
+}
+
+//添付ファイルを選んで送信待ちに入れる
+fn choose_attach_files(app: &SharedApp) {
+	use gtk::gio::prelude::*;
+	if app.borrow().current_room_id.is_none() || app.borrow().editing_active {
+		return;
+	}
+	let window = app.borrow().window.clone();
+	let dialog = gtk::FileChooserNative::new(
+		Some("添付ファイルを選択"),
+		Some(&window),
+		gtk::FileChooserAction::Open,
+		Some("開く"),
+		Some("キャンセル"),
+	);
+	dialog.set_select_multiple(true);
+	let modal_depth = app.borrow().modal_depth.clone();
+	modal_depth.set(modal_depth.get() + 1);
+	let app_clone = app.clone();
+	dialog.connect_response(move |dialog, response| {
+		let modal_depth = app_clone.borrow().modal_depth.clone();
+		modal_depth.set(modal_depth.get() - 1);
+		if response == gtk::ResponseType::Accept {
+			let model = dialog.files();
+			let mut borrowed = app_clone.borrow_mut();
+			for i in 0..model.n_items() {
+				if let Some(file) = model
+					.item(i)
+					.and_then(|object| object.downcast::<gtk::gio::File>().ok())
+				{
+					if let Some(path) = file.path() {
+						if borrowed.pending_file_list.len() < net::MAX_ATTACH_COUNT {
+							borrowed.pending_file_list.push(path);
+						}
+					}
+				}
+			}
+			refresh_pending_file_bar(&borrowed);
+		}
+		dialog.destroy();
+	});
+	dialog.show();
+}
+
 //---------- 送信・編集・削除 ----------
 fn on_send(app: &SharedApp) {
 	if app.borrow().editing_active {
 		commit_editing(app);
 		return;
 	}
-	let (room_id, text) = {
+	let (room_id, text, file_list) = {
 		let borrowed = app.borrow();
 		let room_id = match borrowed.current_room_id {
 			Some(id) => id,
 			None => return,
 		};
-		(room_id, entry_text(&borrowed.entry))
+		(
+			room_id,
+			entry_text(&borrowed.entry),
+			borrowed.pending_file_list.clone(),
+		)
 	};
-	if text_is_blank(&text) {
+	if text_is_blank(&text) && file_list.is_empty() {
 		return;
 	}
 	set_entry_text(&app.borrow().entry, "");
-	let token = add_dummy_message(app, room_id, &text);
+	{
+		let mut borrowed = app.borrow_mut();
+		borrowed.pending_file_list.clear();
+		refresh_pending_file_bar(&borrowed);
+	}
+	let file_name_list: Vec<String> = file_list
+		.iter()
+		.map(|path| {
+			path.file_name()
+				.map(|name| name.to_string_lossy().to_string())
+				.unwrap_or_else(|| path.display().to_string())
+		})
+		.collect();
+	let token = add_dummy_message(app, room_id, &text, &file_name_list);
+	let progress_sender = app.borrow().job_sender.clone();
 	spawn_job(app, move |config, auth| {
-		Job::Send(
-			token,
+		let result = if file_list.is_empty() {
 			chat_api(
 				config,
 				auth,
 				"POST",
 				&format!("/api/room/{}/message", room_id),
 				Some(net::dict_of(vec![("TEXT", Value::String(text))])),
-			),
-		)
+			)
+		} else {
+			//先に分割アップロードしてから、アップロードID付きで送信する
+			let progress = |sent: u64, total: u64| {
+				let _ = progress_sender.send(Job::UploadProgress(token, sent, total));
+			};
+			match net::upload_file_list(auth, &config.chat_url, &file_list, &progress) {
+				Ok(upload_id) => chat_api(
+					config,
+					auth,
+					"POST",
+					&format!("/api/room/{}/message", room_id),
+					Some(net::dict_of(vec![
+						("TEXT", Value::String(text)),
+						("UPLOAD_ID", Value::I64(upload_id)),
+					])),
+				),
+				Err(detail) => Err(detail),
+			}
+		};
+		Job::Send(token, file_list, result)
 	});
 }
 
@@ -2885,7 +3188,44 @@ fn handle_job(app: &SharedApp, job: Job) {
 				Err(detail) => eprintln!("メッセージ単体取得に失敗: {}", detail),
 			}
 		}
-		Job::Send(token, result) => match result {
+		Job::UploadProgress(token, sent, total) => {
+			let borrowed = app.borrow();
+			if let Some(row) = borrowed.rows.iter().find(|r| r.dummy_token == token) {
+				let percent = (sent * 100).checked_div(total).unwrap_or(100);
+				let head = format!(
+					"{}  アップロード中… {}% ({}/{})",
+					borrowed.display_name(borrowed.self_user_id),
+					percent,
+					format_size(sent),
+					format_size(total)
+				);
+				set_selectable_label_text(&row.head, &head);
+			}
+		}
+		Job::FileImage(file_id, data) => {
+			let row_index_list: Vec<usize> = {
+				let mut borrowed = app.borrow_mut();
+				borrowed.file_image_fetching.remove(&file_id);
+				let pixbuf = data.and_then(|data| {
+					let loader = gdk_pixbuf::PixbufLoader::new();
+					loader.write(&data).ok()?;
+					loader.close().ok()?;
+					loader.pixbuf()
+				});
+				borrowed.file_image_cache.insert(file_id, pixbuf);
+				borrowed
+					.rows
+					.iter()
+					.enumerate()
+					.filter(|(_, row)| row.file_list.iter().any(|file| file.id == file_id))
+					.map(|(index, _)| index)
+					.collect()
+			};
+			for row_index in row_index_list {
+				refresh_row_files(app, row_index);
+			}
+		}
+		Job::Send(token, file_list, result) => match result {
 			Ok(root) => {
 				if let Some(message_id) = value_i64(root.get("ID")) {
 					let mut patch_list = Vec::new();
@@ -2944,6 +3284,13 @@ fn handle_job(app: &SharedApp, job: Job) {
 					if entry_text(&borrowed.entry).is_empty() {
 						set_entry_text(&borrowed.entry, &text);
 					}
+				}
+				if file_list.is_empty() == false {
+					let mut borrowed = app.borrow_mut();
+					let mut restored = file_list;
+					restored.append(&mut borrowed.pending_file_list);
+					borrowed.pending_file_list = restored;
+					refresh_pending_file_bar(&borrowed);
 				}
 				show_error(&app.borrow(), &detail);
 			}
@@ -3883,9 +4230,27 @@ fn build_ui_and_run(
 	let send_button = gtk::Button::with_label("送信");
 	send_button.set_valign(gtk::Align::End);
 	plus_button.set_valign(gtk::Align::End);
+	let attach_button = gtk::Button::with_label("📎");
+	attach_button.set_valign(gtk::Align::End);
+	attach_button.set_tooltip_text(Some("ファイルを添付"));
 	pack_start(&entry_hbox, &plus_button, false, false, 0);
+	pack_start(&entry_hbox, &attach_button, false, false, 0);
 	pack_start(&entry_hbox, &entry_scroll, true, true, 0);
 	pack_start(&entry_hbox, &send_button, false, false, 0);
+	//送信待ちの添付ファイル表示バー(入力欄の上)
+	let pending_file_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+	pending_file_bar.set_margin_start(8);
+	pending_file_bar.set_margin_end(8);
+	pending_file_bar.set_margin_top(6);
+	let pending_file_label = gtk::Label::new(None);
+	pending_file_label.set_halign(gtk::Align::Start);
+	pending_file_label.set_ellipsize(pango::EllipsizeMode::End);
+	let pending_file_clear_button = gtk::Button::with_label("✕");
+	pending_file_clear_button.set_has_frame(false);
+	pack_start(&pending_file_bar, &pending_file_label, true, true, 0);
+	pack_start(&pending_file_bar, &pending_file_clear_button, false, false, 0);
+	pending_file_bar.set_visible(false);
+	pack_start(&chat_pane, &pending_file_bar, false, false, 0);
 	pack_start(&chat_pane, &entry_hbox, false, false, 0);
 	right_stack.add_named(&chat_pane, Some("chat"));
 	right_stack.set_visible_child_name("home");
@@ -3914,6 +4279,11 @@ fn build_ui_and_run(
 		entry: entry.clone(),
 		entry_preedit_active: Rc::new(Cell::new(false)),
 		send_button: send_button.clone(),
+		pending_file_list: Vec::new(),
+		pending_file_bar: pending_file_bar.clone(),
+		pending_file_label: pending_file_label.clone(),
+		file_image_cache: HashMap::new(),
+		file_image_fetching: HashSet::new(),
 		self_icon,
 		self_name,
 		home_dm_entry: home_dm_entry.clone(),
@@ -3984,6 +4354,14 @@ fn build_ui_and_run(
 	window.add_controller(press_controller);
 	let app_send = app.clone();
 	send_button.connect_clicked(move |_| on_send(&app_send));
+	let app_attach = app.clone();
+	attach_button.connect_clicked(move |_| choose_attach_files(&app_attach));
+	let app_attach_clear = app.clone();
+	pending_file_clear_button.connect_clicked(move |_| {
+		let mut borrowed = app_attach_clear.borrow_mut();
+		borrowed.pending_file_list.clear();
+		refresh_pending_file_bar(&borrowed);
+	});
 	let app_key = app.clone();
 	let key_controller = gtk::EventControllerKey::new();
 	//TextView自身のキー処理より先に拾う(Enter送信・上矢印編集・Escキャンセル用)。

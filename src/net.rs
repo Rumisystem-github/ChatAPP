@@ -417,6 +417,19 @@ pub fn http_request(
 	body: Option<&[u8]>,
 	extra_header_list: &[String],
 ) -> Option<HttpResponse> {
+	http_request_typed(base_url, method, path, body, extra_header_list, "application/rsdf", 10)
+}
+
+//Content-Typeとタイムアウトを指定する版(ファイルの分割アップロード用)
+pub fn http_request_typed(
+	base_url: &str,
+	method: &str,
+	path: &str,
+	body: Option<&[u8]>,
+	extra_header_list: &[String],
+	content_type: &str,
+	timeout_sec: u64,
+) -> Option<HttpResponse> {
 	let (tls, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
 		(true, rest)
 	} else {
@@ -442,15 +455,16 @@ pub fn http_request(
 			None => (authority, default_port),
 		}
 	};
-	let mut stream = connect(host, port, tls, 10)?;
+	let mut stream = connect(host, port, tls, timeout_sec)?;
 	let mut request = format!(
 		"{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/rsdf\r\nConnection: close\r\n",
 		method, path, authority
 	);
 	if let Some(body) = body {
 		request.push_str(&format!(
-			"Content-Length: {}\r\nContent-Type: application/rsdf\r\n",
-			body.len()
+			"Content-Length: {}\r\nContent-Type: {}\r\n",
+			body.len(),
+			content_type
 		));
 	}
 	for header in extra_header_list {
@@ -625,6 +639,20 @@ pub fn signed_api(
 		Some(value) => Some(rsdf::encode(value)?),
 		None => None,
 	};
+	signed_api_raw(auth, base_url, method, path, body_bytes.as_deref(), "application/rsdf", 10)
+}
+
+//生ボディで署名付きAPIを叩く版(ファイルの分割アップロード用。
+//署名対象はRSDF版と同じで、ボディのSHA-256が入る)
+pub fn signed_api_raw(
+	auth: &Auth,
+	base_url: &str,
+	method: &str,
+	path: &str,
+	body_bytes: Option<&[u8]>,
+	content_type: &str,
+	timeout_sec: u64,
+) -> Result<Value, String> {
 	let timestamp = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.map(|d| d.as_secs())
@@ -645,7 +673,7 @@ pub fn signed_api(
 		nonce_value = 1;
 	}
 	let nonce = nonce_value.to_string();
-	let body_hash = sha256_hex(body_bytes.as_deref().unwrap_or(&[]));
+	let body_hash = sha256_hex(body_bytes.unwrap_or(&[]));
 	//署名対象:pathはクエリ込み
 	let sign_target = format!(
 		"{}\n{}\n{}\n{}\n{}\n{}",
@@ -659,7 +687,7 @@ pub fn signed_api(
 		format!("Signature-Timestamp: {}", timestamp),
 		format!("Signature-Nonce: {}", nonce),
 	];
-	let response = http_request(base_url, method, path, body_bytes.as_deref(), &header_list)
+	let response = http_request_typed(base_url, method, path, body_bytes, &header_list, content_type, timeout_sec)
 		.ok_or_else(|| format!("HTTP通信自体が失敗しました ({} {}{})", method, base_url, path))?;
 	if response.status != 200 {
 		return Err(error_detail(&response));
@@ -953,5 +981,316 @@ pub fn stream_thread(
 				}
 			}
 		}
+	}
+}
+
+//---------- 添付ファイルの分割アップロード ----------
+//1ファイルの上限(サーバー側と合わせる)
+pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+//添付数の上限(サーバー側と合わせる)
+pub const MAX_ATTACH_COUNT: usize = 128;
+//分割アップロードの初期チャンクサイズ。署名のタイムスタンプ許容が
+//±10秒しかないため、転送に10秒以上かかる回線では401になる。
+//その場合はチャンクを半分にして同じ位置から再送する
+const UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+const UPLOAD_CHUNK_MIN: usize = 256 * 1024;
+
+//拡張子からMIMEタイプを推定する。分からなければoctet-stream
+pub fn guess_mimetype(path: &std::path::Path) -> String {
+	let extension = path
+		.extension()
+		.map(|value| value.to_string_lossy().to_lowercase())
+		.unwrap_or_default();
+	let mimetype = match extension.as_str() {
+		"png" => "image/png",
+		"jpg" | "jpeg" => "image/jpeg",
+		"gif" => "image/gif",
+		"webp" => "image/webp",
+		"avif" => "image/avif",
+		"jxl" => "image/jxl",
+		"bmp" => "image/bmp",
+		"svg" => "image/svg+xml",
+		"ico" => "image/x-icon",
+		"tif" | "tiff" => "image/tiff",
+		"mp4" => "video/mp4",
+		"webm" => "video/webm",
+		"mkv" => "video/x-matroska",
+		"mov" => "video/quicktime",
+		"avi" => "video/x-msvideo",
+		"mp3" => "audio/mpeg",
+		"ogg" => "audio/ogg",
+		"opus" => "audio/opus",
+		"flac" => "audio/flac",
+		"wav" => "audio/wav",
+		"m4a" => "audio/mp4",
+		"pdf" => "application/pdf",
+		"zip" => "application/zip",
+		"gz" => "application/gzip",
+		"xz" => "application/x-xz",
+		"zst" => "application/zstd",
+		"7z" => "application/x-7z-compressed",
+		"tar" => "application/x-tar",
+		"txt" | "log" => "text/plain",
+		"md" => "text/markdown",
+		"html" | "htm" => "text/html",
+		"css" => "text/css",
+		"js" => "text/javascript",
+		"json" => "application/json",
+		"xml" => "application/xml",
+		"csv" => "text/csv",
+		_ => "application/octet-stream",
+	};
+	mimetype.to_string()
+}
+
+//ファイル一覧を分割アップロードしてアップロードIDを返す。
+//progressは(送信済みバイト数, 合計バイト数)で呼ばれる
+pub fn upload_file_list(
+	auth: &Auth,
+	base_url: &str,
+	path_list: &[std::path::PathBuf],
+	progress: &dyn Fn(u64, u64),
+) -> Result<i64, String> {
+	use std::io::{Read, Seek, SeekFrom};
+
+	if path_list.is_empty() {
+		return Err("アップロードするファイルがありません".to_string());
+	}
+	if path_list.len() > MAX_ATTACH_COUNT {
+		return Err(format!("添付できるのは{}個までです", MAX_ATTACH_COUNT));
+	}
+
+	let mut size_list: Vec<u64> = Vec::new();
+	let mut total_size: u64 = 0;
+	for path in path_list {
+		let metadata = std::fs::metadata(path)
+			.map_err(|error| format!("{} を読めません: {}", path.display(), error))?;
+		if metadata.is_file() == false {
+			return Err(format!("{} はファイルではありません", path.display()));
+		}
+		if metadata.len() > MAX_FILE_SIZE {
+			return Err(format!("{} は1GiBを超えています", path.display()));
+		}
+		size_list.push(metadata.len());
+		total_size += metadata.len();
+	}
+
+	let init = signed_api(
+		auth,
+		base_url,
+		"POST",
+		"/api/file/upload",
+		Some(dict_of(vec![("COUNT", Value::I64(path_list.len() as i64))])),
+	)?;
+	let upload_id = init
+		.get("UPLOAD_ID")
+		.and_then(|value| value.as_i64())
+		.ok_or_else(|| "アップロードIDが返ってきませんでした".to_string())?;
+
+	let mut sent_size: u64 = 0;
+	let mut chunk_size = UPLOAD_CHUNK_SIZE;
+	for (number, path) in path_list.iter().enumerate() {
+		let size = size_list[number];
+		let mimetype = guess_mimetype(path);
+		let mut file = std::fs::File::open(path)
+			.map_err(|error| format!("{} を開けません: {}", path.display(), error))?;
+		let mut offset: u64 = 0;
+		//0バイトのファイルも1回だけ空チャンクを送って完了させる
+		loop {
+			let want = std::cmp::min(chunk_size as u64, size - offset) as usize;
+			let mut buffer = vec![0u8; want];
+			file.seek(SeekFrom::Start(offset))
+				.map_err(|error| format!("{} を読めません: {}", path.display(), error))?;
+			file.read_exact(&mut buffer)
+				.map_err(|error| format!("{} を読めません: {}", path.display(), error))?;
+
+			let request_path = format!(
+				"/api/file/upload/{}/{}?SIZE={}&MIMETYPE={}&OFFSET={}",
+				upload_id,
+				number,
+				size,
+				uri_escape(&mimetype),
+				offset
+			);
+			//転送が長引くと署名のタイムスタンプがずれて401になる。
+			//その場合はサーバー側に届いていないので、チャンクを
+			//半分にして同じ位置から再送する
+			let result = signed_api_raw(
+				auth,
+				base_url,
+				"POST",
+				&request_path,
+				Some(&buffer),
+				&mimetype,
+				120,
+			);
+			let response = match result {
+				Ok(response) => response,
+				Err(detail) => {
+					if detail.starts_with("HTTP 401") && chunk_size > UPLOAD_CHUNK_MIN {
+						chunk_size = std::cmp::max(chunk_size / 2, UPLOAD_CHUNK_MIN);
+						continue;
+					}
+					return Err(detail);
+				}
+			};
+
+			let received = response
+				.get("RECEIVED")
+				.and_then(|value| value.as_i64())
+				.unwrap_or(0) as u64;
+			if received != offset + want as u64 {
+				return Err(format!(
+					"アップロードの受信量が合いません ({}: 期待{} 実際{})",
+					path.display(),
+					offset + want as u64,
+					received
+				));
+			}
+			offset = received;
+			progress(sent_size + offset, total_size);
+			if offset >= size {
+				break;
+			}
+		}
+		sent_size += size;
+	}
+
+	Ok(upload_id)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::io::{Read, Write};
+	use std::net::TcpListener;
+
+	#[test]
+	fn mimetype_guess() {
+		assert_eq!(guess_mimetype(std::path::Path::new("a.PNG")), "image/png");
+		assert_eq!(guess_mimetype(std::path::Path::new("a.zip")), "application/zip");
+		assert_eq!(
+			guess_mimetype(std::path::Path::new("a.unknown")),
+			"application/octet-stream"
+		);
+		assert_eq!(
+			guess_mimetype(std::path::Path::new("noext")),
+			"application/octet-stream"
+		);
+	}
+
+	//モックサーバー相手に初期化→分割アップロード→完了まで通す
+	#[test]
+	fn upload_round_trip() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let mut request_list: Vec<(String, Vec<u8>)> = Vec::new();
+			//初期化1回+ファイル2件分(通常1件は1チャンク、0バイト1件)
+			for _ in 0..3 {
+				let (mut stream, _) = listener.accept().unwrap();
+				let mut raw = Vec::new();
+				let mut buf = [0u8; 8192];
+				let header_end;
+				loop {
+					let count = stream.read(&mut buf).unwrap();
+					raw.extend_from_slice(&buf[..count]);
+					if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+						header_end = pos + 4;
+						break;
+					}
+				}
+				let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+				let content_length: usize = header_text
+					.lines()
+					.find_map(|line| {
+						line.to_lowercase()
+							.strip_prefix("content-length:")
+							.map(|value| value.trim().parse().unwrap())
+					})
+					.unwrap_or(0);
+				while raw.len() < header_end + content_length {
+					let count = stream.read(&mut buf).unwrap();
+					if count == 0 {
+						break;
+					}
+					raw.extend_from_slice(&buf[..count]);
+				}
+				let path = header_text
+					.lines()
+					.next()
+					.unwrap()
+					.split_whitespace()
+					.nth(1)
+					.unwrap()
+					.to_string();
+				let body = raw[header_end..header_end + content_length].to_vec();
+				let response_body = if path == "/api/file/upload" {
+					rsdf::encode(&dict_of(vec![
+						("STATUS", Value::Bool(true)),
+						("UPLOAD_ID", Value::I64(42)),
+					]))
+					.unwrap()
+				} else {
+					//OFFSET+ボディ長を受信量として返す
+					let offset: i64 = path
+						.split("OFFSET=")
+						.nth(1)
+						.unwrap()
+						.parse()
+						.unwrap();
+					rsdf::encode(&dict_of(vec![
+						("STATUS", Value::Bool(true)),
+						("RECEIVED", Value::I64(offset + body.len() as i64)),
+						("COMPLETE", Value::Bool(true)),
+					]))
+					.unwrap()
+				};
+				let response = format!(
+					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					response_body.len()
+				);
+				stream.write_all(response.as_bytes()).unwrap();
+				stream.write_all(&response_body).unwrap();
+				request_list.push((path, body));
+			}
+			request_list
+		});
+
+		let dir = std::env::temp_dir().join(format!("rumichat-upload-test-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let file1 = dir.join("hello.txt");
+		std::fs::write(&file1, b"hello world").unwrap();
+		let file2 = dir.join("empty.bin");
+		std::fs::write(&file2, b"").unwrap();
+
+		let auth = Auth {
+			seed: [7u8; 32],
+			fingerprint: "test".to_string(),
+		};
+		let progress_list = std::cell::RefCell::new(Vec::new());
+		let upload_id = upload_file_list(
+			&auth,
+			&format!("http://127.0.0.1:{}", port),
+			&[file1, file2],
+			&|sent, total| progress_list.borrow_mut().push((sent, total)),
+		)
+		.unwrap();
+		assert_eq!(upload_id, 42);
+
+		let request_list = server.join().unwrap();
+		assert_eq!(request_list[0].0, "/api/file/upload");
+		assert_eq!(
+			request_list[1].0,
+			"/api/file/upload/42/0?SIZE=11&MIMETYPE=text%2Fplain&OFFSET=0"
+		);
+		assert_eq!(request_list[1].1, b"hello world");
+		assert_eq!(
+			request_list[2].0,
+			"/api/file/upload/42/1?SIZE=0&MIMETYPE=application%2Foctet-stream&OFFSET=0"
+		);
+		assert_eq!(request_list[2].1.len(), 0);
+		assert_eq!(progress_list.borrow().last(), Some(&(11, 11)));
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
