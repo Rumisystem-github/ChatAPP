@@ -2211,6 +2211,14 @@ fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path
 					gdk_pixbuf::InterpType::Bilinear,
 				)
 			})
+			.map(|pixbuf| {
+				pixbuf.new_subpixbuf(
+					(cover_width - PENDING_TILE_SIZE) / 2,
+					(cover_height - PENDING_TILE_SIZE) / 2,
+					PENDING_TILE_SIZE,
+					PENDING_TILE_SIZE,
+				)
+			})
 	});
 	let on_image = background.is_some();
 
@@ -2259,7 +2267,18 @@ fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path
 	content.set_halign(gtk::Align::Center);
 	content.set_valign(gtk::Align::Center);
 	if let Some(pixbuf) = &preview {
-		let image = gtk::Picture::for_pixbuf(pixbuf);
+		let ratio = f64::min(
+			(PENDING_TILE_SIZE - 12) as f64 / pixbuf.width() as f64,
+			64.0 / pixbuf.height() as f64,
+		);
+		let scaled = pixbuf
+			.scale_simple(
+				((pixbuf.width() as f64 * ratio) as i32).max(1),
+				((pixbuf.height() as f64 * ratio) as i32).max(1),
+				gdk_pixbuf::InterpType::Bilinear,
+			)
+			.unwrap_or_else(|| pixbuf.clone());
+		let image = gtk::Picture::for_pixbuf(&scaled);
 		image.set_content_fit(gtk::ContentFit::Contain);
 		image.set_can_shrink(true);
 		image.set_size_request(PENDING_TILE_SIZE - 12, 64);
