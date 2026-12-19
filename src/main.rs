@@ -2040,6 +2040,8 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 		}
 		None => label.upcast::<gtk::Widget>(),
 	};
+	//クリック判定が横に伸びないよう内容幅に留める
+	widget.set_halign(gtk::Align::Start);
 	//クリックでアプリ内ビュワーを開く(動画/バイナリ・テキスト)
 	if file.url.is_empty() == false {
 		let app_viewer = app.clone();
@@ -2149,6 +2151,7 @@ fn make_message_row(
 		body.set_visible(false);
 	}
 	let file_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	file_box.set_halign(gtk::Align::Start);
 	for file in &file_list {
 		let widget = build_attach_widget(app, file);
 		pack_start(&file_box, &widget, false, false, 0);
