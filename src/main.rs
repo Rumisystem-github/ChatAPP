@@ -236,6 +236,7 @@ enum Job {
 	Send(i64, Vec<std::path::PathBuf>, ApiResult),
 	UploadProgress(i64, u64, u64),
 	FileImage(i64, Option<Vec<u8>>),
+	FileHead(i64, Option<Vec<u8>>),
 	Edit(i64, i64, String, String, ApiResult),
 	Delete(ApiResult),
 	DmOpen(ApiResult),
@@ -368,6 +369,9 @@ struct App {
 	//添付画像のキャッシュ(ファイルID→Pixbuf。失敗はNoneで覚えて再取得しない)
 	file_image_cache: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
 	file_image_fetching: HashSet<i64>,
+	//添付ファイル先頭バイトのキャッシュ(バイナリ16進数プレビュー用)
+	file_head_cache: HashMap<i64, Option<Vec<u8>>>,
+	file_head_fetching: HashSet<i64>,
 	self_icon: gtk::Image,
 	self_name: gtk::Label,
 	home_dm_entry: gtk::Entry,
@@ -1389,6 +1393,33 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 		}
 	}
 
+	//画像以外は先頭バイトを取得し、テキストは先頭数行、
+	//バイナリは大文字16進数をリンクの上に出す
+	let head_text = if file.url.is_empty() == false {
+		let mut borrowed = app.borrow_mut();
+		match borrowed.file_head_cache.get(&file.id) {
+			Some(Some(data)) => {
+				text_preview_bytes(data).or_else(|| hex_preview_bytes(data))
+			}
+			Some(None) => None,
+			None => {
+				if borrowed.file_head_fetching.contains(&file.id) == false {
+					borrowed.file_head_fetching.insert(file.id);
+					let sender = borrowed.job_sender.clone();
+					let file_id = file.id;
+					let url = file.url.clone();
+					std::thread::spawn(move || {
+						let data = net::http_get_url_head(&url, 512);
+						let _ = sender.send(Job::FileHead(file_id, data));
+					});
+				}
+				None
+			}
+		}
+	} else {
+		None
+	};
+
 	//画像以外(と画像取得失敗時)はリンク表示
 	let label = gtk::Label::new(None);
 	label.set_halign(gtk::Align::Start);
@@ -1415,7 +1446,19 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 			glib::Propagation::Stop
 		});
 	}
-	label.upcast::<gtk::Widget>()
+	match head_text {
+		Some(text) => {
+			let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
+			let preview_label = gtk::Label::new(Some(&text));
+			preview_label.set_widget_name("pending-file-preview-text");
+			preview_label.set_halign(gtk::Align::Start);
+			preview_label.set_xalign(0.0);
+			pack_start(&vbox, &preview_label, false, false, 0);
+			pack_start(&vbox, &label, false, false, 0);
+			vbox.upcast::<gtk::Widget>()
+		}
+		None => label.upcast::<gtk::Widget>(),
+	}
 }
 
 //行の添付表示を作り直す(画像取得完了時)
@@ -2140,11 +2183,15 @@ fn hex_preview_text(path: &std::path::Path) -> Option<String> {
 	let mut file = std::fs::File::open(path).ok()?;
 	let mut buffer = [0u8; 30];
 	let read = file.read(&mut buffer).ok()?;
-	if read == 0 {
+	hex_preview_bytes(&buffer[..read])
+}
+
+fn hex_preview_bytes(data: &[u8]) -> Option<String> {
+	if data.is_empty() {
 		return None;
 	}
 	let mut line_list: Vec<String> = Vec::new();
-	for chunk in buffer[..read].chunks(6) {
+	for chunk in data[..data.len().min(30)].chunks(6) {
 		let parts: Vec<String> = chunk.iter().map(|byte| format!("{:02X}", byte)).collect();
 		line_list.push(parts.join(" "));
 	}
@@ -2157,7 +2204,15 @@ fn text_preview_text(path: &std::path::Path) -> Option<String> {
 	let mut file = std::fs::File::open(path).ok()?;
 	let mut buffer = [0u8; 512];
 	let read = file.read(&mut buffer).ok()?;
-	let text = std::str::from_utf8(&buffer[..read]).ok()?;
+	text_preview_bytes(&buffer[..read])
+}
+
+fn text_preview_bytes(data: &[u8]) -> Option<String> {
+	//末尾でUTF-8文字が切れていたら、そこまでで判定する
+	let text = match std::str::from_utf8(data) {
+		Ok(text) => text,
+		Err(error) => std::str::from_utf8(&data[..error.valid_up_to()]).ok()?,
+	};
 	if text
 		.chars()
 		.any(|ch| ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t')
@@ -3674,6 +3729,23 @@ fn handle_job(app: &SharedApp, job: Job) {
 				refresh_row_files(app, row_index);
 			}
 		}
+		Job::FileHead(file_id, data) => {
+			let row_index_list: Vec<usize> = {
+				let mut borrowed = app.borrow_mut();
+				borrowed.file_head_fetching.remove(&file_id);
+				borrowed.file_head_cache.insert(file_id, data);
+				borrowed
+					.rows
+					.iter()
+					.enumerate()
+					.filter(|(_, row)| row.file_list.iter().any(|file| file.id == file_id))
+					.map(|(index, _)| index)
+					.collect()
+			};
+			for row_index in row_index_list {
+				refresh_row_files(app, row_index);
+			}
+		}
 		Job::Send(token, file_list, result) => match result {
 			Ok(root) => {
 				if let Some(message_id) = value_i64(root.get("ID")) {
@@ -4735,6 +4807,8 @@ fn build_ui_and_run(
 		pending_file_box: pending_file_box.clone(),
 		file_image_cache: HashMap::new(),
 		file_image_fetching: HashSet::new(),
+		file_head_cache: HashMap::new(),
+		file_head_fetching: HashSet::new(),
 		self_icon,
 		self_name,
 		home_dm_entry: home_dm_entry.clone(),
