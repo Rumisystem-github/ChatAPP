@@ -1369,9 +1369,23 @@ fn download_file_to_progress(
 	let (sender, receiver) = channel::<DownloadEvent>();
 	std::thread::spawn(move || {
 		let progress_sender = sender.clone();
-		let ok = net::http_download_url_to_file(&url, &path, &move |received, total| {
-			let _ = progress_sender.send(DownloadEvent::Progress(received, total));
-		});
+		//途中まで落ちたファイルを完成品と誤認しないよう.partへ落としてから移す
+		let part_path = path.with_extension(format!(
+			"{}.part",
+			path.extension()
+				.map(|extension| extension.to_string_lossy().to_string())
+				.unwrap_or_default()
+		));
+		let downloaded =
+			net::http_download_url_to_file(&url, &part_path, &move |received, total| {
+				let _ = progress_sender.send(DownloadEvent::Progress(received, total));
+			});
+		let ok = if downloaded {
+			std::fs::rename(&part_path, &path).is_ok()
+		} else {
+			let _ = std::fs::remove_file(&part_path);
+			false
+		};
 		let _ = sender.send(DownloadEvent::Done(ok));
 	});
 	glib::timeout_add_local(Duration::from_millis(100), move || loop {
@@ -1495,11 +1509,17 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 		label.set_text("読み込みに失敗しました");
 		return;
 	}
-	let path = dir.join(format!(
-		"file-{}.{}",
-		file.id,
-		extension_from_mimetype(&file.mimetype)
-	));
+	let path = viewer_temp_path(file);
+	//ダウンロード済みなら再ダウンロードせず再生する
+	if cached_viewer_path(file).is_some() {
+		let video = gtk::Video::for_filename(Some(&path));
+		video.set_autoplay(true);
+		video.set_hexpand(true);
+		video.set_vexpand(true);
+		container.remove(&label);
+		pack_start(&container, &video, true, true, 0);
+		return;
+	}
 	let label_progress = label.clone();
 	download_file_to_progress(
 		file.url.clone(),
@@ -1532,6 +1552,26 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 
 //添付ファイルビュワーの共通枠。モーダルダイアログとして開き、
 //上に「保存」「既定のアプリで開く」ボタンを付ける
+//ビュワー用の一時ファイルパス
+fn viewer_temp_path(file: &AttachFile) -> std::path::PathBuf {
+	std::env::temp_dir()
+		.join("rumichat-viewer")
+		.join(format!(
+			"file-{}.{}",
+			file.id,
+			extension_from_mimetype(&file.mimetype)
+		))
+}
+
+//既にダウンロード済みの一時ファイルがあればそのパス
+fn cached_viewer_path(file: &AttachFile) -> Option<std::path::PathBuf> {
+	let path = viewer_temp_path(file);
+	match std::fs::metadata(&path) {
+		Ok(metadata) if metadata.len() > 0 => Some(path),
+		_ => None,
+	}
+}
+
 fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 	let parent = app.borrow().window.clone();
 	let window = gtk::Window::new();
@@ -1574,7 +1614,15 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 		dialog.connect_response(move |dialog, response| {
 			if response == gtk::ResponseType::Accept {
 				if let Some(path) = dialog.file().and_then(|file| file.path()) {
-					download_file_to(file_dialog.url.clone(), path, |_| {});
+					//ダウンロード済みならコピーで済ませる
+					match cached_viewer_path(&file_dialog) {
+						Some(cached) => {
+							let _ = std::fs::copy(&cached, &path);
+						}
+						None => {
+							download_file_to(file_dialog.url.clone(), path, |_| {});
+						}
+					}
 				}
 			}
 			dialog.destroy();
@@ -1586,15 +1634,17 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 	let file_open = file.clone();
 	let window_open = window.clone();
 	open_button.connect_clicked(move |_| {
+		//ダウンロード済みならそのまま開く
+		if let Some(path) = cached_viewer_path(&file_open) {
+			let uri = format!("file://{}", path.display());
+			gtk::show_uri(Some(&window_open), &uri, gdk::CURRENT_TIME);
+			return;
+		}
 		let dir = std::env::temp_dir().join("rumichat-viewer");
 		if std::fs::create_dir_all(&dir).is_err() {
 			return;
 		}
-		let path = dir.join(format!(
-			"file-{}.{}",
-			file_open.id,
-			extension_from_mimetype(&file_open.mimetype)
-		));
+		let path = viewer_temp_path(&file_open);
 		let window_done = window_open.clone();
 		let path_done = path.clone();
 		download_file_to(file_open.url.clone(), path, move |ok| {
