@@ -1572,6 +1572,17 @@ fn cached_viewer_path(file: &AttachFile) -> Option<std::path::PathBuf> {
 	}
 }
 
+//キャッシュへ書く(.part経由で半端なファイルを残さない)
+fn write_cache_file(path: &std::path::Path, data: &[u8]) {
+	if let Some(dir) = path.parent() {
+		let _ = std::fs::create_dir_all(dir);
+	}
+	let part_path = path.with_extension("part");
+	if std::fs::write(&part_path, data).is_ok() {
+		let _ = std::fs::rename(&part_path, path);
+	}
+}
+
 fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 	let parent = app.borrow().window.clone();
 	let window = gtk::Window::new();
@@ -1875,24 +1886,61 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 						let sender = borrowed.job_sender.clone();
 						let file_id = file.id;
 						let url = file.url.clone();
+						let cache_path = viewer_temp_path(file);
 						std::thread::spawn(move || {
 							let data = if is_video {
-								//動画は一時ファイルへ落として先頭フレームを取る
-								let dir = net::cache_dir().join("viewer");
-								let _ = std::fs::create_dir_all(&dir);
-								let path = dir.join(format!("file-{}", file_id));
-								match net::http_get_url(&url) {
-									Some(bytes) => {
-										if std::fs::write(&path, bytes).is_ok() {
-											video_frame_png_bytes(&path)
+								//サムネPNGをキャッシュし、次回はffmpegもダウンロードもしない
+								let thumb_path = net::cache_dir()
+									.join("thumb")
+									.join(format!("file-{}.png", file_id));
+								match std::fs::read(&thumb_path) {
+									Ok(data) if data.is_empty() == false => Some(data),
+									_ => {
+										//動画本体がキャッシュに無ければ落としてから先頭フレームを取る
+										let cached = std::fs::metadata(&cache_path)
+											.map(|metadata| metadata.len() > 0)
+											.unwrap_or(false);
+										let ready = if cached {
+											true
+										} else {
+											if let Some(dir) = cache_path.parent() {
+												let _ = std::fs::create_dir_all(dir);
+											}
+											let part_path =
+												cache_path.with_extension("part");
+											let downloaded =
+												net::http_download_url_to_file(
+													&url,
+													&part_path,
+													&|_, _| {},
+												);
+											downloaded
+												&& std::fs::rename(&part_path, &cache_path)
+													.is_ok()
+										};
+										let frame = if ready {
+											video_frame_png_bytes(&cache_path)
 										} else {
 											None
+										};
+										if let Some(frame) = &frame {
+											write_cache_file(&thumb_path, frame);
 										}
+										frame
 									}
-									None => None,
 								}
 							} else {
-								net::http_get_url(&url)
+								//添付画像もキャッシュし、次回はダウンロードしない
+								match std::fs::read(&cache_path) {
+									Ok(data) if data.is_empty() == false => Some(data),
+									_ => {
+										let data = net::http_get_url(&url);
+										if let Some(data) = &data {
+											write_cache_file(&cache_path, data);
+										}
+										data
+									}
+								}
 							};
 							let _ = sender.send(Job::FileImage(file_id, data));
 						});
@@ -4675,6 +4723,23 @@ fn apply_settings(app: &SharedApp, settings: Settings) {
 	}
 }
 
+//ディレクトリ配下の合計サイズ
+fn dir_size(dir: &std::path::Path) -> u64 {
+	let mut total = 0;
+	if let Ok(entry_list) = std::fs::read_dir(dir) {
+		for entry in entry_list.flatten() {
+			if let Ok(metadata) = entry.metadata() {
+				if metadata.is_dir() {
+					total += dir_size(&entry.path());
+				} else {
+					total += metadata.len();
+				}
+			}
+		}
+	}
+	total
+}
+
 fn settings_page_grid() -> gtk::Grid {
 	let grid = gtk::Grid::new();
 	grid.set_row_spacing(8);
@@ -4762,6 +4827,37 @@ fn show_settings(app: &SharedApp) {
 			apply_settings(&app, settings);
 		});
 	}
+
+	//キャッシュ:使用量とクリア
+	let cache_page = settings_page_grid();
+	let cache_size_label = gtk::Label::new(None);
+	cache_size_label.set_halign(gtk::Align::Start);
+	let update_cache_size = {
+		let cache_size_label = cache_size_label.clone();
+		move || {
+			cache_size_label.set_text(&format_size(dir_size(&net::cache_dir())));
+		}
+	};
+	update_cache_size();
+	let cache_clear_button = gtk::Button::with_label("キャッシュをクリア");
+	{
+		let app = app.clone();
+		let update_cache_size = update_cache_size.clone();
+		cache_clear_button.connect_clicked(move |_| {
+			let _ = std::fs::remove_dir_all(net::cache_dir());
+			//メモリ上の画像キャッシュも捨てて再取得させる
+			let mut borrowed = app.borrow_mut();
+			borrowed.file_image_cache.clear();
+			borrowed.file_animation_cache.clear();
+			borrowed.file_head_cache.clear();
+			drop(borrowed);
+			update_cache_size();
+		});
+	}
+	cache_page.attach(&settings_row_label("キャッシュ使用量"), 0, 0, 1, 1);
+	cache_page.attach(&cache_size_label, 1, 0, 1, 1);
+	cache_page.attach(&cache_clear_button, 1, 1, 1, 1);
+	notebook.append_page(&cache_page, Some(&gtk::Label::new(Some("キャッシュ"))));
 
 	//情報:アプリバージョン
 	let info_page = settings_page_grid();
