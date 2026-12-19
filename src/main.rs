@@ -2840,6 +2840,20 @@ fn select_group(app: &SharedApp, group_id: i64) {
 	refresh_group_user_list(app, group_id);
 }
 
+//入力欄の+ボタンのメニュー。グループバーの+(グループ作成等)とは別に作る
+fn show_entry_plus_menu(app: &SharedApp, button: &gtk::Button) {
+	let app_attach = app.clone();
+	show_popover_menu(
+		button,
+		None,
+		vec![(
+			"ファイルを添付",
+			true,
+			Box::new(move || choose_attach_files(&app_attach)) as Box<dyn Fn()>,
+		)],
+	);
+}
+
 fn show_create_menu(app: &SharedApp, button: &gtk::Button) {
 	let app_create = app.clone();
 	let app_join = app.clone();
@@ -4230,11 +4244,7 @@ fn build_ui_and_run(
 	let send_button = gtk::Button::with_label("送信");
 	send_button.set_valign(gtk::Align::End);
 	plus_button.set_valign(gtk::Align::End);
-	let attach_button = gtk::Button::with_label("📎");
-	attach_button.set_valign(gtk::Align::End);
-	attach_button.set_tooltip_text(Some("ファイルを添付"));
 	pack_start(&entry_hbox, &plus_button, false, false, 0);
-	pack_start(&entry_hbox, &attach_button, false, false, 0);
 	pack_start(&entry_hbox, &entry_scroll, true, true, 0);
 	pack_start(&entry_hbox, &send_button, false, false, 0);
 	//送信待ちの添付ファイル表示バー(入力欄の上)
@@ -4354,8 +4364,6 @@ fn build_ui_and_run(
 	window.add_controller(press_controller);
 	let app_send = app.clone();
 	send_button.connect_clicked(move |_| on_send(&app_send));
-	let app_attach = app.clone();
-	attach_button.connect_clicked(move |_| choose_attach_files(&app_attach));
 	let app_attach_clear = app.clone();
 	pending_file_clear_button.connect_clicked(move |_| {
 		let mut borrowed = app_attach_clear.borrow_mut();
@@ -4386,7 +4394,7 @@ fn build_ui_and_run(
 		entry_placeholder_clone.set_visible(buffer.char_count() == 0);
 	});
 	let app_plus = app.clone();
-	plus_button.connect_clicked(move |button| show_create_menu(&app_plus, button));
+	plus_button.connect_clicked(move |button| show_entry_plus_menu(&app_plus, button));
 	let app_left_menu = app.clone();
 	left_menu_button.connect_clicked(move |button| {
 		show_left_header_menu(&app_left_menu, button)
