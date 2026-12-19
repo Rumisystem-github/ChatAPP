@@ -5629,6 +5629,10 @@ fn build_ui_and_run(
 	app.borrow().rebuild_member_icons();
 	app.borrow().rebuild_left_list();
 	main_loop.run();
+	//終了時にダウンロードした添付ファイル等の一時ファイルを抹消する
+	for dir_name in ["rumichat-viewer", "rumichat-paste"] {
+		let _ = std::fs::remove_dir_all(std::env::temp_dir().join(dir_name));
+	}
 }
 
 fn open_dm_by_uid(app: &SharedApp) {
