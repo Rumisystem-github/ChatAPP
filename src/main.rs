@@ -410,6 +410,9 @@ struct App {
 	//過去履歴を上へ挿入したときのスクロール位置保持用(旧upper, 旧value)。
 	//size-allocateで増えた分だけvalueをずらす。borrow外で読める形にする
 	pending_scroll_restore: Rc<Cell<Option<(f64, f64)>>>,
+	//一番下に張り付いているか。新規メッセージで自動スクロールする条件で、
+	//画像読み込み等でアイテムの高さが変わっても下端を保つために使う
+	stick_to_bottom: Rc<Cell<bool>>,
 	//過去履歴の挿入中は下端追従を止める
 	inserting_older: bool,
 	//モーダルダイアログ表示中はジョブ・イベント処理を止めるための深さ。
@@ -4770,6 +4773,7 @@ fn build_ui_and_run(
 		profile_map: HashMap::new(),
 		left_rebuilding: Rc::new(Cell::new(false)),
 		pending_scroll_restore: Rc::new(Cell::new(None)),
+		stick_to_bottom: Rc::new(Cell::new(true)),
 		inserting_older: false,
 		modal_depth: Rc::new(Cell::new(0)),
 		selection_label_press: Rc::new(Cell::new((0, 0, 0))),
@@ -4868,17 +4872,32 @@ fn build_ui_and_run(
 	{
 		//size-allocateが無いため、vadjustmentのupper変化(changed)で拾う
 		let pending = app.borrow().pending_scroll_restore.clone();
+		let stick_to_bottom = app.borrow().stick_to_bottom.clone();
+		let app_stick = app.clone();
 		let adjustment = msg_scroll.vadjustment();
 		adjustment.connect_changed(move |adjustment| {
 			if let Some((old_upper, old_value)) = pending.take() {
 				adjustment.set_value(old_value + (adjustment.upper() - old_upper));
+			} else if stick_to_bottom.get()
+				&& app_stick.borrow().inserting_older == false
+			{
+				//一番下に張り付いている間は、画像読み込み等で
+				//アイテムの高さが変わっても下端へ寄せ直す
+				let adjustment = adjustment.clone();
+				glib::idle_add_local_once(move || {
+					adjustment.set_value(adjustment.upper() - adjustment.page_size());
+				});
 			}
 		});
 	}
 	//上端近くで過去履歴を読む
 	let app_scroll = app.clone();
 	{ let adjustment = msg_scroll.vadjustment();
+		let stick_to_bottom = app.borrow().stick_to_bottom.clone();
 		adjustment.connect_value_changed(move |adjustment| {
+			stick_to_bottom.set(
+				adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0,
+			);
 			if adjustment.value() < 80.0 {
 				let should_load = {
 					let borrowed = app_scroll.borrow();
