@@ -1755,7 +1755,9 @@ fn open_image_viewer(
 
 //添付ファイル1件分の表示部品。画像は取得して表示し、それ以外はリンクにする
 fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
-	let is_image = file.mimetype.starts_with("image/") && file.url.is_empty() == false;
+	let is_video = file.mimetype.starts_with("video/");
+	let is_image = (file.mimetype.starts_with("image/") || is_video)
+		&& file.url.is_empty() == false;
 	if is_image {
 		enum ImageState {
 			Ready(gdk_pixbuf::Pixbuf),
@@ -1774,7 +1776,24 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 						let file_id = file.id;
 						let url = file.url.clone();
 						std::thread::spawn(move || {
-							let data = net::http_get_url(&url);
+							let data = if is_video {
+								//動画は一時ファイルへ落として先頭フレームを取る
+								let dir = std::env::temp_dir().join("rumichat-viewer");
+								let _ = std::fs::create_dir_all(&dir);
+								let path = dir.join(format!("file-{}", file_id));
+								match net::http_get_url(&url) {
+									Some(bytes) => {
+										if std::fs::write(&path, bytes).is_ok() {
+											video_frame_png_bytes(&path)
+										} else {
+											None
+										}
+									}
+									None => None,
+								}
+							} else {
+								net::http_get_url(&url)
+							};
 							let _ = sender.send(Job::FileImage(file_id, data));
 						});
 					}
@@ -1814,18 +1833,40 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 				let pixbuf_viewer = pixbuf.clone();
 				let click = gtk::GestureClick::new();
 				click.connect_released(move |_, _, _, _| {
-					open_image_viewer(
-						&app_viewer,
-						&file_viewer,
-						&pixbuf_viewer,
-						animation.clone(),
-					);
+					if is_video {
+						open_video_viewer(&app_viewer, &file_viewer);
+					} else {
+						open_image_viewer(
+							&app_viewer,
+							&file_viewer,
+							&pixbuf_viewer,
+							animation.clone(),
+						);
+					}
 				});
 				image.add_controller(click);
+				if is_video {
+					//再生マークを重ねる
+					let overlay = gtk::Overlay::new();
+					overlay.set_halign(gtk::Align::Start);
+					overlay.set_valign(gtk::Align::Start);
+					overlay.set_child(Some(&image));
+					let play_label = gtk::Label::new(Some("▶"));
+					play_label.set_widget_name("video-play-mark");
+					play_label.set_halign(gtk::Align::Center);
+					play_label.set_valign(gtk::Align::Center);
+					play_label.set_can_target(false);
+					overlay.add_overlay(&play_label);
+					return overlay.upcast::<gtk::Widget>();
+				}
 				return image.upcast::<gtk::Widget>();
 			}
 			ImageState::Loading => {
-				let label = gtk::Label::new(Some("🖼 画像を読み込み中…"));
+				let label = gtk::Label::new(Some(if is_video {
+					"🎬 動画を読み込み中…"
+				} else {
+					"🖼 画像を読み込み中…"
+				}));
 				label.set_halign(gtk::Align::Start);
 				return label.upcast::<gtk::Widget>();
 			}
@@ -2619,6 +2660,34 @@ fn video_frame_pixbuf(path: &std::path::Path) -> Option<gdk_pixbuf::Pixbuf> {
 		cache.borrow_mut().insert(key, result.clone());
 	});
 	result
+}
+
+//映像の先頭フレームをPNGバイト列で返す(スレッド間受け渡し用)
+fn video_frame_png_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+	for seek in ["1", "0"] {
+		let output_path = std::env::temp_dir().join(format!(
+			"rumichat-thumb-{}-{}.png",
+			std::process::id(),
+			seek
+		));
+		let status = std::process::Command::new("ffmpeg")
+			.args(["-v", "error", "-ss", seek, "-i"])
+			.arg(path)
+			.args(["-frames:v", "1", "-vf", "scale=480:-2", "-y"])
+			.arg(&output_path)
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.status();
+		let data = match status {
+			Ok(status) if status.success() => std::fs::read(&output_path).ok(),
+			_ => None,
+		};
+		let _ = std::fs::remove_file(&output_path);
+		if data.is_some() {
+			return data;
+		}
+	}
+	None
 }
 
 //タイルプレビュー用の画像。画像ファイルそのものか、映像の先頭フレーム
@@ -5063,7 +5132,8 @@ fn build_ui_and_run(
 		#pending-file-name-row { background: #EEEEEE; border-radius: 4px; padding: 0 3px; }\n\
 		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); border-radius: 4px; padding: 0 3px; }\n\
 		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n\
-		#pending-file-preview-text { font-family: monospace; font-size: 7pt; color: #333; }\n",
+		#pending-file-preview-text { font-family: monospace; font-size: 7pt; color: #333; }\n\
+		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
