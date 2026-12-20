@@ -6535,13 +6535,37 @@ fn build_ui_and_run(
 	self_display_name: String,
 	first_stream: net::StreamKind,
 ) {
-	//CSSはテーマ適用時に読み込む
+	//テーマに依らないアプリ固有の骨格CSS。テーマ(AuroraGlass・外部テーマ)は
+	//APPLICATION優先度で当てるので、その一段下に置いて色や形はテーマに譲る。
+	//これが無いとシステムテーマ時に添付タイルや選択中カードの枠まで消える
 	let css = gtk::CssProvider::new();
+	css.load_from_data(
+		"\
+		.plate { border: 1px solid alpha(currentColor, 0.18); border-radius: 5px; }\n\
+		#group-icon, #group-icon-selected { padding: 0; border-radius: 999px; font-weight: bold; }\n\
+		#group-icon { border: 2px solid transparent; }\n\
+		#group-icon-selected { border: 2px solid currentColor; }\n\
+		#chat-title { font-weight: bold; font-size: 14pt; }\n\
+		#left-header { border-bottom: 1px solid alpha(currentColor, 0.18); }\n\
+		#left-list row:selected label { font-weight: bold; }\n\
+		#message-row-editing { background: alpha(currentColor, 0.12); border-radius: 5px; }\n\
+		#entry-scroll { border: 1px solid alpha(currentColor, 0.35); border-radius: 6px; }\n\
+		#entry-placeholder { opacity: 0.55; }\n\
+		#pending-file-tile, #pending-file-tile-image { border: 1px solid alpha(currentColor, 0.35); border-radius: 8px; padding: 4px; }\n\
+		#pending-file-name { font-size: 9pt; opacity: 0.7; }\n\
+		#pending-file-name-row { background: alpha(currentColor, 0.08); border-radius: 4px; padding: 0 3px; }\n\
+		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); color: #222; border-radius: 4px; padding: 0 3px; }\n\
+		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n\
+		#pending-file-preview-text { font-family: monospace; font-size: 7pt; }\n\
+		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n\
+		#theme-card-selected { border: 2px solid currentColor; }\n\
+		paned > separator { background: transparent; border: none; box-shadow: none; min-width: 0px; min-height: 8px; }\n",
+	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
 			&display,
 			&css,
-			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION - 1,
 		);
 	}
 
