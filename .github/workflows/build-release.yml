@@ -943,6 +943,7 @@ jobs:
             ${{ matrix.pkg_prefix }}-pkgconf
             ${{ matrix.pkg_prefix }}-gcc
             make
+            unzip
       - name: GTK2を入れる (Windows x86_64)
         if: matrix.name == 'windows-legacy-x86_64'
         shell: msys2 {0}
@@ -952,9 +953,12 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          curl -L -o /tmp/gtk2.zip https://download.gnome.org/binaries/win32/gtk+/2.24/gtk+-bundle_2.24.10-20120208_win32.zip
-          mkdir -p /tmp/gtk2
-          unzip -q /tmp/gtk2.zip -d /tmp/gtk2
+          curl -L -o gtk2.zip https://download.gnome.org/binaries/win32/gtk+/2.24/gtk+-bundle_2.24.10-20120208_win32.zip
+          mkdir -p gtk2-bundle
+          unzip -q gtk2.zip -d gtk2-bundle
+          # バンドルの.pcはprefixがビルド時の絶対パスのままなので、
+          # legacy/から見た相対パスへ書き換える
+          sed -i 's|^prefix=.*|prefix=../gtk2-bundle|' gtk2-bundle/lib/pkgconfig/*.pc
       - name: Rust (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -975,7 +979,7 @@ jobs:
           set -euo pipefail
           cd legacy
           if [ "${{ matrix.name }}" = "windows-legacy-x86" ]; then
-            PKG_CONFIG_PATH=/tmp/gtk2/lib/pkgconfig make CC=gcc
+            PKG_CONFIG_PATH=../gtk2-bundle/lib/pkgconfig make CC=gcc
           else
             mingw32-make
           fi
