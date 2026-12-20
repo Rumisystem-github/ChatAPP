@@ -5683,235 +5683,100 @@ fn theme_choice_list() -> Vec<(String, String)> {
 	choice_list
 }
 
-//テーマのプレビュー画像を生成する。実際のテーマCSSから色を拾って
-//ミニチュアの画面(上バー・一覧・チャット・ボタン)を描く
-fn theme_preview_pixbuf(theme_value: &str) -> gdk_pixbuf::Pixbuf {
-	let width = 192;
-	let height = 120;
-	let surface =
-		cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
-			.expect("プレビュー用サーフェス");
-	let context = cairo::Context::new(&surface).expect("プレビュー用コンテキスト");
-	let aurora = theme_value == "AuroraGlass";
-	//色:背景・面・アクセント
-	let (bg, plate, accent) = if aurora {
-		((0.96, 0.98, 0.98), (1.0, 1.0, 1.0), (0.99, 0.72, 0.82))
-	} else if theme_value == "system" {
-		((0.94, 0.94, 0.94), (1.0, 1.0, 1.0), (0.21, 0.52, 0.89))
-	} else {
-		let css = std::fs::read_to_string(theme_value).unwrap_or_default();
-		let color_list = css_hex_color_list(&css);
-		//テーマの標準色名(@define-color)を優先して拾う
-		let defined = |name: &str| css_defined_color(&css, name);
-		let bg = defined("theme_bg_color")
-			.or_else(|| {
-				color_list
-					.iter()
-					.copied()
-					.find(|color| color.0 + color.1 + color.2 > 2.4)
-			})
-			.unwrap_or((0.94, 0.94, 0.94));
-		let accent = defined("theme_selected_bg_color").unwrap_or_else(|| {
-			color_list
-			.iter()
-			.copied()
-			.max_by(|a, b| {
-				let saturation = |color: &(f64, f64, f64)| {
-					color.0.max(color.1).max(color.2)
-						- color.0.min(color.1).min(color.2)
-				};
-				saturation(a)
-					.partial_cmp(&saturation(b))
-					.unwrap_or(std::cmp::Ordering::Equal)
-			})
-				.unwrap_or((0.21, 0.52, 0.89))
-		});
-		let plate = defined("theme_base_color").unwrap_or((1.0, 1.0, 1.0));
-		(bg, plate, accent)
-	};
-	//背景
-	if aurora {
-		let gradient = cairo::LinearGradient::new(0.0, 0.0, width as f64, height as f64);
-		gradient.add_color_stop_rgb(0.0, 0.85, 1.0, 0.92);
-		gradient.add_color_stop_rgb(0.5, 0.92, 0.95, 1.0);
-		gradient.add_color_stop_rgb(1.0, 1.0, 0.88, 0.93);
-		let _ = context.set_source(&gradient);
-	} else {
-		context.set_source_rgb(bg.0, bg.1, bg.2);
-	}
-	context.rectangle(0.0, 0.0, width as f64, height as f64);
-	let _ = context.fill();
-	//テーマCSSが参照する画像素材があれば背景に敷く
-	if aurora == false && theme_value != "system" {
-		if let Some(asset) = theme_asset_pixbuf(theme_value) {
-			let scale = (width as f64 / asset.width() as f64)
-				.max(height as f64 / asset.height() as f64);
-			let _ = context.save();
-			context.scale(scale, scale);
-			context.set_source_pixbuf(&asset, 0.0, 0.0);
-			let _ = context.paint_with_alpha(0.85);
-			let _ = context.restore();
-		}
-	}
-	//PLATE風の面
-	let draw_plate = |x: f64, y: f64, w: f64, h: f64| {
-		context.set_source_rgba(plate.0, plate.1, plate.2, if aurora { 0.55 } else { 1.0 });
-		rounded_rect(&context, x, y, w, h, 5.0);
-		let _ = context.fill_preserve();
-		context.set_source_rgba(0.51, 0.51, 0.51, 0.35);
-		context.set_line_width(1.0);
-		let _ = context.stroke();
-	};
-	draw_plate(6.0, 6.0, 180.0, 22.0);
-	draw_plate(6.0, 34.0, 52.0, 80.0);
-	draw_plate(64.0, 34.0, 122.0, 58.0);
-	draw_plate(64.0, 98.0, 122.0, 16.0);
-	//グループの円
+//テーマのプレビュー。枠内のミニチュアUIにだけそのテーマのCSSを適用する。
+//StyleContextへプロバイダを足す形なので、アプリ全体には影響しない
+fn theme_preview_widget(theme_value: &str) -> gtk::Widget {
+	let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	root.add_css_class("background");
+	root.set_size_request(192, 120);
+	root.set_margin_start(4);
+	root.set_margin_end(4);
+	root.set_margin_top(4);
+	root.set_margin_bottom(4);
+	//上バー
+	let top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	for i in 0..4 {
-		let cx = 20.0 + i as f64 * 24.0;
+		let button = gtk::Button::with_label(["⌂", "る", "開", "+"][i]);
+		button.set_size_request(22, 22);
 		if i == 1 {
-			context.set_source_rgb(accent.0, accent.1, accent.2);
+			button.set_widget_name("group-icon-selected");
 		} else {
-			context.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+			button.set_widget_name("group-icon");
 		}
-		context.arc(cx, 17.0, 8.0, 0.0, std::f64::consts::TAU);
-		let _ = context.fill_preserve();
-		context.set_source_rgba(0.51, 0.51, 0.51, 0.35);
-		let _ = context.stroke();
+		top.append(&button);
 	}
-	//一覧の選択行と文字の線
-	context.set_source_rgba(accent.0, accent.1, accent.2, 0.45);
-	rounded_rect(&context, 9.0, 52.0, 46.0, 12.0, 3.0);
-	let _ = context.fill();
-	context.set_source_rgba(0.2, 0.2, 0.2, 0.55);
-	for (x, y, w) in [
-		(12.0, 42.0, 34.0),
-		(12.0, 72.0, 28.0),
-		(72.0, 44.0, 60.0),
-		(72.0, 58.0, 92.0),
-		(72.0, 70.0, 74.0),
-		(72.0, 104.0, 70.0),
-	] {
-		rounded_rect(&context, x, y, w, 4.0, 2.0);
-		let _ = context.fill();
+	root.append(&top);
+	let body = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+	body.set_vexpand(true);
+	//部屋一覧
+	let list = gtk::ListBox::new();
+	list.set_widget_name("left-list");
+	list.set_size_request(72, -1);
+	for name in ["# general", "# 開発", "# 雑談"] {
+		let row = gtk::ListBoxRow::new();
+		let label = gtk::Label::new(Some(name));
+		label.set_halign(gtk::Align::Start);
+		row.set_child(Some(&label));
+		list.append(&row);
 	}
-	//送信ボタン
-	context.set_source_rgb(accent.0, accent.1, accent.2);
-	rounded_rect(&context, 152.0, 100.0, 28.0, 12.0, 3.0);
-	let _ = context.fill();
-	drop(context);
-	//cairoのARGB32(リトルエンディアンBGRA)からPixbufへ
-	let stride = surface.stride();
-	let data = surface.take_data().expect("プレビューデータ");
-	let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-	for y in 0..height {
-		for x in 0..width {
-			let offset = (y * stride + x * 4) as usize;
-			rgba.extend_from_slice(&[
-				data[offset + 2],
-				data[offset + 1],
-				data[offset],
-				data[offset + 3],
-			]);
-		}
+	list.select_row(list.row_at_index(1).as_ref());
+	body.append(&list);
+	//チャットと入力欄
+	let right = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	right.set_hexpand(true);
+	let title = gtk::Label::new(Some("# 開発"));
+	title.set_widget_name("chat-title");
+	title.set_halign(gtk::Align::Start);
+	right.append(&title);
+	for text in ["るみ: こんにちは", "藍: やっほー"] {
+		let label = gtk::Label::new(Some(text));
+		label.set_halign(gtk::Align::Start);
+		right.append(&label);
 	}
-	gdk_pixbuf::Pixbuf::from_bytes(
-		&glib::Bytes::from(&rgba),
-		gdk_pixbuf::Colorspace::Rgb,
-		true,
-		8,
-		width,
-		height,
-		width * 4,
-	)
-}
-
-//CSSの@define-color 名 #RRGGBB;を拾う
-fn css_defined_color(css: &str, name: &str) -> Option<(f64, f64, f64)> {
-	let marker = format!("@define-color {name} ");
-	let start = css.find(&marker)? + marker.len();
-	css_hex_color_list(&css[start..]).into_iter().next()
-}
-
-//テーマCSS中のurl(...)画像素材を拾う。大きいものを優先する
-fn theme_asset_pixbuf(css_path: &str) -> Option<gdk_pixbuf::Pixbuf> {
-	let css = std::fs::read_to_string(css_path).ok()?;
-	let base = std::path::Path::new(css_path).parent()?;
-	let mut candidate_list: Vec<gdk_pixbuf::Pixbuf> = Vec::new();
-	let mut rest = css.as_str();
-	while let Some(start) = rest.find("url(") {
-		rest = &rest[start + 4..];
-		let Some(end) = rest.find(')') else {
-			break;
-		};
-		let url = rest[..end].trim().trim_matches('"').trim_matches('\'');
-		rest = &rest[end..];
-		if url.starts_with("data:") || url.starts_with("http") {
-			continue;
-		}
-		//resource://や相対パスはテーマフォルダ基準で探す
-		let relative = url.trim_start_matches("resource:///");
-		let path = base.join(relative);
-		if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file(&path) {
-			if pixbuf.width() >= 64 && pixbuf.height() >= 64 {
-				candidate_list.push(pixbuf);
-			}
-		}
-		if candidate_list.len() >= 16 {
-			break;
-		}
-	}
-	candidate_list
-		.into_iter()
-		.max_by_key(|pixbuf| pixbuf.width() * pixbuf.height())
-}
-
-fn rounded_rect(context: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-	context.new_sub_path();
-	context.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-	context.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-	context.arc(
-		x + r,
-		y + h - r,
-		r,
-		std::f64::consts::FRAC_PI_2,
-		std::f64::consts::PI,
+	let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	spacer.set_vexpand(true);
+	right.append(&spacer);
+	let entry_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+	let entry = gtk::Entry::new();
+	entry.set_placeholder_text(Some("メッセージ"));
+	entry.set_hexpand(true);
+	entry_row.append(&entry);
+	entry_row.append(&gtk::Button::with_label("送信"));
+	right.append(&entry_row);
+	body.append(&right);
+	root.append(&body);
+	//枠内だけにテーマを適用する。まず現在のテーマの影響を消す
+	let reset = gtk::CssProvider::new();
+	reset.load_from_data(
+		"* { background-image: none; background-color: transparent; \
+		 color: #222; border: none; box-shadow: none; font-size: 10px; } \
+		 button { background-color: #eee; border: 1px solid #bbb; \
+		 border-radius: 4px; padding: 2px 6px; } \
+		 entry { background-color: #fff; border: 1px solid #bbb; \
+		 border-radius: 4px; padding: 2px 6px; } \
+		 list, row { background-color: transparent; } \
+		 row:selected { background-color: #3584e4; color: #fff; }",
 	);
-	context.arc(
-		x + r,
-		y + r,
-		r,
-		std::f64::consts::PI,
-		std::f64::consts::PI * 1.5,
-	);
-	context.close_path();
-}
-
-//CSS中の#RRGGBBを拾う
-fn css_hex_color_list(css: &str) -> Vec<(f64, f64, f64)> {
-	let bytes = css.as_bytes();
-	let mut color_list = Vec::new();
-	let mut i = 0;
-	while i + 7 <= bytes.len() {
-		if bytes[i] == b'#'
-			&& bytes[i + 1..i + 7]
-				.iter()
-				.all(|byte| byte.is_ascii_hexdigit())
-		{
-			let parse = |range: std::ops::Range<usize>| {
-				u8::from_str_radix(&css[range], 16).unwrap_or(0) as f64 / 255.0
-			};
-			color_list.push((
-				parse(i + 1..i + 3),
-				parse(i + 3..i + 5),
-				parse(i + 5..i + 7),
-			));
-			i += 7;
+	apply_css_provider_recursive(&root.clone().upcast(), &reset);
+	if theme_value != "system" {
+		let provider = gtk::CssProvider::new();
+		if theme_value == "AuroraGlass" {
+			provider.load_from_data(include_str!("aurora_glass.css"));
 		} else {
-			i += 1;
+			provider.load_from_path(theme_value);
 		}
+		apply_css_provider_recursive(&root.clone().upcast(), &provider);
 	}
-	color_list
+	root.upcast()
+}
+
+fn apply_css_provider_recursive(widget: &gtk::Widget, provider: &gtk::CssProvider) {
+	widget
+		.style_context()
+		.add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+	for child in children_of(widget) {
+		apply_css_provider_recursive(&child, provider);
+	}
 }
 
 fn apply_theme(app: &SharedApp, theme_name: &str) {
@@ -6069,9 +5934,7 @@ fn show_settings(app: &SharedApp) {
 	let current_theme = app.borrow().theme_name.clone();
 	for (label, value) in &theme_choice_list {
 		let card_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-		let picture = gtk::Picture::for_pixbuf(&theme_preview_pixbuf(value));
-		picture.set_size_request(192, 120);
-		card_box.append(&picture);
+		card_box.append(&theme_preview_widget(value));
 		card_box.append(&gtk::Label::new(Some(label)));
 		let card = gtk::Button::new();
 		card.set_child(Some(&card_box));
