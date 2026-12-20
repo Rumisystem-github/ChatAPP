@@ -443,9 +443,12 @@ struct App {
 	profile_map: HashMap<i64, Profile>,
 	//左一覧再構築中のrow-selected再入を弾くためのフラグ(Appのborrow外で読める形)
 	left_rebuilding: Rc<Cell<bool>>,
-	//過去履歴を上へ挿入したときのスクロール位置保持用。
-	//見えていた行(アンカー)と、その行の上端から表示上端までのずれ。
-	pending_scroll_anchor: Rc<RefCell<Option<(gtk::ListBoxRow, f64)>>>,
+	//スクロール位置保持用。見えていた行(アンカー)と、その行の上端から
+	//表示上端までのずれ、世代。過去履歴の挿入と、表示中より上の行で
+	//添付画像等の読み込み完了により高さが変わる場合の両方で使う。
+	//世代は、古い復元ループが新しいアンカーを消さないための目印
+	pending_scroll_anchor: Rc<RefCell<Option<(gtk::ListBoxRow, f64, u64)>>>,
+	scroll_anchor_generation: u64,
 	//一番下に張り付いているか。新規メッセージで自動スクロールする条件で、
 	//画像読み込み等でアイテムの高さが変わっても下端を保つために使う
 	stick_to_bottom: Rc<Cell<bool>>,
@@ -2811,6 +2814,59 @@ fn is_near_bottom(app: &App) -> bool {
 	adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0
 }
 
+//今見えている先頭の行をアンカーとして覚える。行の高さが変わる処理の前に呼ぶ。
+//upperの増分方式は割り当て確定のタイミングでずれるため、行そのものを基準にする
+fn capture_scroll_anchor(app: &SharedApp) -> u64 {
+	let mut borrowed = app.borrow_mut();
+	borrowed.scroll_anchor_generation += 1;
+	let generation = borrowed.scroll_anchor_generation;
+	let adjustment = borrowed.msg_scroll.vadjustment();
+	let value = adjustment.value();
+	let msg_list = borrowed.msg_list.clone();
+	let anchor = borrowed.rows.iter().find_map(|row| {
+		let (_, y) = row.row.translate_coordinates(&msg_list, 0.0, 0.0)?;
+		let height = row.row.height() as f64;
+		if y + height > value {
+			Some((row.row.clone(), y - value, generation))
+		} else {
+			None
+		}
+	});
+	*borrowed.pending_scroll_anchor.borrow_mut() = anchor;
+	generation
+}
+
+//高さが確定するまで数フレーム、アンカー行が捕捉時と同じ画面位置へ来るよう
+//スクロール位置を合わせ直す。新しいアンカーが捕捉されていたら何もしない
+fn schedule_scroll_anchor_restore(app: &SharedApp, generation: u64) {
+	let app_anchor = app.clone();
+	let mut remain = 10;
+	glib::idle_add_local(move || {
+		let borrowed = app_anchor.borrow();
+		let anchor = borrowed.pending_scroll_anchor.borrow();
+		if let Some((row, offset, anchor_generation)) = anchor.as_ref() {
+			if *anchor_generation == generation {
+				if let Some((_, y)) =
+					row.translate_coordinates(&borrowed.msg_list, 0.0, 0.0)
+				{
+					borrowed.msg_scroll.vadjustment().set_value(y - offset);
+				}
+			}
+		}
+		drop(anchor);
+		remain -= 1;
+		if remain <= 0 {
+			let mut anchor = borrowed.pending_scroll_anchor.borrow_mut();
+			if matches!(anchor.as_ref(), Some((_, _, g)) if *g == generation) {
+				*anchor = None;
+			}
+			glib::ControlFlow::Break
+		} else {
+			glib::ControlFlow::Continue
+		}
+	});
+}
+
 //日付が変わる境目にだけ区切りを出す。行の追加・削除のたびに呼び直す形で、
 //履歴・新着・ページング・削除・ダミー差し替えのどの経路でも重複や欠けが出ない
 fn recompute_date_separators(app: &App) {
@@ -4834,24 +4890,10 @@ fn handle_job(app: &SharedApp, job: Job) {
 				Ok(root) => {
 					//過去読み込みは上へ挿入するので、挿入前のスクロール位置を
 					//覚えておき、size-allocateで増えた分だけずらして見た目を保つ
+					let mut anchor_generation = 0;
 					if initial == false {
-						let mut borrowed = app.borrow_mut();
-						let adjustment = borrowed.msg_scroll.vadjustment();
-						//今見えている先頭の行をアンカーとして覚える。upperの増分方式は
-						//割り当て確定のタイミングでずれるため、行そのものを基準にする
-						let value = adjustment.value();
-						let msg_list = borrowed.msg_list.clone();
-						let anchor = borrowed.rows.iter().find_map(|row| {
-							let (_, y) = row.row.translate_coordinates(&msg_list, 0.0, 0.0)?;
-							let height = row.row.height() as f64;
-							if y + height > value {
-								Some((row.row.clone(), y - value))
-							} else {
-								None
-							}
-						});
-						*borrowed.pending_scroll_anchor.borrow_mut() = anchor;
-						borrowed.inserting_older = true;
+						anchor_generation = capture_scroll_anchor(app);
+						app.borrow_mut().inserting_older = true;
 					}
 					let mut received_count = 0;
 					let mut inserted_count = 0;
@@ -4884,27 +4926,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 						scroll_to_bottom(app);
 						flush_pending_event_list(app);
 					} else if inserted_count > 0 {
-						let app_anchor = app.clone();
-						let mut remain = 10;
-						glib::idle_add_local(move || {
-							let borrowed = app_anchor.borrow();
-							if let Some((row, offset)) =
-								borrowed.pending_scroll_anchor.borrow().as_ref()
-							{
-								if let Some((_, y)) =
-									row.translate_coordinates(&borrowed.msg_list, 0.0, 0.0)
-								{
-									borrowed.msg_scroll.vadjustment().set_value(y - offset);
-								}
-							}
-							remain -= 1;
-							if remain <= 0 {
-								*borrowed.pending_scroll_anchor.borrow_mut() = None;
-								glib::ControlFlow::Break
-							} else {
-								glib::ControlFlow::Continue
-							}
-						});
+						schedule_scroll_anchor_restore(app, anchor_generation);
 					} else {
 						*app.borrow().pending_scroll_anchor.borrow_mut() = None;
 					}
@@ -5006,8 +5028,18 @@ fn handle_job(app: &SharedApp, job: Job) {
 					.map(|(index, _)| index)
 					.collect()
 			};
+			//表示中より上の行で高さが変わると見ている場所がずれるため、
+			//下端張り付きでないときはアンカーで位置を保つ
+			let anchor_generation = if app.borrow().stick_to_bottom.get() {
+				None
+			} else {
+				Some(capture_scroll_anchor(app))
+			};
 			for row_index in row_index_list {
 				refresh_row_files(app, row_index);
+			}
+			if let Some(generation) = anchor_generation {
+				schedule_scroll_anchor_restore(app, generation);
 			}
 		}
 		Job::FileHead(file_id, data) => {
@@ -5023,8 +5055,18 @@ fn handle_job(app: &SharedApp, job: Job) {
 					.map(|(index, _)| index)
 					.collect()
 			};
+			//表示中より上の行で高さが変わると見ている場所がずれるため、
+			//下端張り付きでないときはアンカーで位置を保つ
+			let anchor_generation = if app.borrow().stick_to_bottom.get() {
+				None
+			} else {
+				Some(capture_scroll_anchor(app))
+			};
 			for row_index in row_index_list {
 				refresh_row_files(app, row_index);
+			}
+			if let Some(generation) = anchor_generation {
+				schedule_scroll_anchor_restore(app, generation);
 			}
 		}
 		Job::Send(token, file_list, result) => match result {
@@ -6202,6 +6244,7 @@ fn build_ui_and_run(
 		profile_map: HashMap::new(),
 		left_rebuilding: Rc::new(Cell::new(false)),
 		pending_scroll_anchor: Rc::new(RefCell::new(None)),
+		scroll_anchor_generation: 0,
 		stick_to_bottom: Rc::new(Cell::new(true)),
 		inserting_older: false,
 		modal_depth: Rc::new(Cell::new(0)),
