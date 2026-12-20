@@ -5701,12 +5701,18 @@ fn theme_preview_pixbuf(theme_value: &str) -> gdk_pixbuf::Pixbuf {
 	} else {
 		let css = std::fs::read_to_string(theme_value).unwrap_or_default();
 		let color_list = css_hex_color_list(&css);
-		let bg = color_list
-			.iter()
-			.copied()
-			.find(|color| color.0 + color.1 + color.2 > 2.4)
+		//テーマの標準色名(@define-color)を優先して拾う
+		let defined = |name: &str| css_defined_color(&css, name);
+		let bg = defined("theme_bg_color")
+			.or_else(|| {
+				color_list
+					.iter()
+					.copied()
+					.find(|color| color.0 + color.1 + color.2 > 2.4)
+			})
 			.unwrap_or((0.94, 0.94, 0.94));
-		let accent = color_list
+		let accent = defined("theme_selected_bg_color").unwrap_or_else(|| {
+			color_list
 			.iter()
 			.copied()
 			.max_by(|a, b| {
@@ -5718,8 +5724,10 @@ fn theme_preview_pixbuf(theme_value: &str) -> gdk_pixbuf::Pixbuf {
 					.partial_cmp(&saturation(b))
 					.unwrap_or(std::cmp::Ordering::Equal)
 			})
-			.unwrap_or((0.21, 0.52, 0.89));
-		(bg, (1.0, 1.0, 1.0), accent)
+				.unwrap_or((0.21, 0.52, 0.89))
+		});
+		let plate = defined("theme_base_color").unwrap_or((1.0, 1.0, 1.0));
+		(bg, plate, accent)
 	};
 	//背景
 	if aurora {
@@ -5733,6 +5741,18 @@ fn theme_preview_pixbuf(theme_value: &str) -> gdk_pixbuf::Pixbuf {
 	}
 	context.rectangle(0.0, 0.0, width as f64, height as f64);
 	let _ = context.fill();
+	//テーマCSSが参照する画像素材があれば背景に敷く
+	if aurora == false && theme_value != "system" {
+		if let Some(asset) = theme_asset_pixbuf(theme_value) {
+			let scale = (width as f64 / asset.width() as f64)
+				.max(height as f64 / asset.height() as f64);
+			let _ = context.save();
+			context.scale(scale, scale);
+			context.set_source_pixbuf(&asset, 0.0, 0.0);
+			let _ = context.paint_with_alpha(0.85);
+			let _ = context.restore();
+		}
+	}
 	//PLATE風の面
 	let draw_plate = |x: f64, y: f64, w: f64, h: f64| {
 		context.set_source_rgba(plate.0, plate.1, plate.2, if aurora { 0.55 } else { 1.0 });
@@ -5804,6 +5824,46 @@ fn theme_preview_pixbuf(theme_value: &str) -> gdk_pixbuf::Pixbuf {
 		height,
 		width * 4,
 	)
+}
+
+//CSSの@define-color 名 #RRGGBB;を拾う
+fn css_defined_color(css: &str, name: &str) -> Option<(f64, f64, f64)> {
+	let marker = format!("@define-color {name} ");
+	let start = css.find(&marker)? + marker.len();
+	css_hex_color_list(&css[start..]).into_iter().next()
+}
+
+//テーマCSS中のurl(...)画像素材を拾う。大きいものを優先する
+fn theme_asset_pixbuf(css_path: &str) -> Option<gdk_pixbuf::Pixbuf> {
+	let css = std::fs::read_to_string(css_path).ok()?;
+	let base = std::path::Path::new(css_path).parent()?;
+	let mut candidate_list: Vec<gdk_pixbuf::Pixbuf> = Vec::new();
+	let mut rest = css.as_str();
+	while let Some(start) = rest.find("url(") {
+		rest = &rest[start + 4..];
+		let Some(end) = rest.find(')') else {
+			break;
+		};
+		let url = rest[..end].trim().trim_matches('"').trim_matches('\'');
+		rest = &rest[end..];
+		if url.starts_with("data:") || url.starts_with("http") {
+			continue;
+		}
+		//resource://や相対パスはテーマフォルダ基準で探す
+		let relative = url.trim_start_matches("resource:///");
+		let path = base.join(relative);
+		if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file(&path) {
+			if pixbuf.width() >= 64 && pixbuf.height() >= 64 {
+				candidate_list.push(pixbuf);
+			}
+		}
+		if candidate_list.len() >= 16 {
+			break;
+		}
+	}
+	candidate_list
+		.into_iter()
+		.max_by_key(|pixbuf| pixbuf.width() * pixbuf.height())
 }
 
 fn rounded_rect(context: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
