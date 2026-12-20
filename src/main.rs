@@ -5808,6 +5808,8 @@ fn theme_preview_widget(theme_value: &str, background_css: &str) -> gtk::Widget 
 		if theme_value == "AuroraGlass" {
 			provider.load_from_data(include_str!("aurora_glass.css"));
 		} else {
+			//Yaru等、リソースimportが解決できないテーマの警告を抑える
+			provider.connect_parsing_error(|_, _, _| {});
 			provider.load_from_path(theme_value);
 		}
 		apply_css_provider_recursive(&root.clone().upcast(), &provider);
@@ -5840,6 +5842,7 @@ fn apply_theme(app: &SharedApp, theme_name: &str) {
 			plate::set_enabled(false);
 		}
 		path => {
+			css_provider.connect_parsing_error(|_, _, _| {});
 			css_provider.load_from_path(path);
 			plate::set_enabled(false);
 		}
