@@ -1,0 +1,8 @@
+[package]
+name = "rumichat-legacy"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+gtk = "0.18"
+openssl = { version = "0.10", features = ["vendored"] }
