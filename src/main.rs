@@ -6681,7 +6681,7 @@ fn main() {
 	//フェーズ:SQL読み込み、Vulkan初期化、アセット読み込み、データ取得、認証、サーバー接続
 	let (splash, splash_progress) = splash_window();
 	splash.present();
-	splash_progress.set(0, 0.0, 0.0, "SQL読み込み中...");
+	splash_progress.set(0, 0.0, 0.0, "SQL読み込み");
 	if let Some(error) = config_dir_error {
 		startup_dialog(
 			&format!(
@@ -6696,14 +6696,14 @@ fn main() {
 	//アプリ内SQLiteは設定ディレクトリに置く
 	//(Linux ~/.config/rumichat、macOS Library/Application Support/rumichat、
 	//Windows %APPDATA%\rumichat)
-	splash_progress.set(0, 0.5, 0.5, "SQL読み込み中...");
+	splash_progress.set(0, 0.5, 0.5, "SQL読み込み");
 	let db = std::sync::Arc::new(
 		db::Db::open(&config.config_dir.join("rumichat.db"))
 			.or_else(|| db::Db::open(std::path::Path::new(":memory:")))
 			.expect("SQLiteを開けない"),
 	);
-	splash_progress.set(1, 1.0, 1.0, "Vulkan初期化中...");
-	splash_progress.set(2, 0.0, 0.0, "アセット読み込み中...");
+	splash_progress.set(1, 1.0, 1.0, "Vulkan初期化");
+	splash_progress.set(2, 0.0, 0.0, "アセット読み込み");
 	//TPM無し警告(初回のみ)
 	if net::tpm_device().is_none()
 		&& db.setting_get("no_tpm_warned").is_none()
@@ -6752,7 +6752,7 @@ fn main() {
 			}
 		}
 	}
-	splash_progress.set(4, 0.0, 0.0, "認証中...");
+	splash_progress.set(4, 0.0, 0.0, "認証");
 	let seed = match net::token_load(&db, &config) {
 		Some(seed) => seed,
 		None => {
@@ -6789,7 +6789,7 @@ fn main() {
 	let auth = Auth { seed, fingerprint };
 
 	//待機表示しつつ認証確認とストリーミング接続
-	splash_progress.set(5, 0.0, 0.0, "サーバー接続中...");
+	splash_progress.set(5, 0.0, 0.0, "サーバー接続");
 	pump_main_context();
 	//デバッグ用:スプラッシュを数秒見せる(メインコンテキストを回すのでGIFも回る)
 	{
@@ -6851,7 +6851,7 @@ fn main() {
 	let self_display_name = value_text(user_dict.get("NAME"))
 		.or_else(|| value_text(self_root.get("NAME")))
 		.unwrap_or_default();
-	splash_progress.set(6, 1.0, 1.0, "起動中...");
+	splash_progress.set(6, 1.0, 1.0, "データ取得");
 	splash.destroy();
 
 	build_ui_and_run(config, db, auth, self_user_id, self_display_name, first_stream);
@@ -6881,6 +6881,10 @@ impl SplashProgress {
 		self.task_bar.set_fraction(task.clamp(0.0, 1.0));
 		self.progress_bar.set_fraction(progress.clamp(0.0, 1.0));
 		self.label.set_text(text);
+		self.label.queue_resize();
+		if let Some(parent) = self.label.parent() {
+			parent.queue_resize();
+		}
 		pump_main_context();
 	}
 }
@@ -6897,8 +6901,8 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 	css.load_from_data(
 		".splash-window { background: transparent; } \
 		 .splash-text { color: #fff; font-size: 14pt; font-weight: bold; } \
-		 .splash-phase { background: rgba(255,255,255,0.35); border-radius: 3px; min-height: 10px; } \
-		 .splash-phase-done { background: #fff; } \
+		 .splash-phase { background: #fff; border-radius: 3px; min-height: 10px; } \
+		 .splash-phase-done { background: #FED6E3; } \
 		 .splash-phase-current { background: #FED6E3; } \
 		 .splash-bar trough { background: rgba(255,255,255,0.35); border-radius: 3px; min-height: 8px; } \
 		 .splash-bar progress { background: #fff; border-radius: 3px; }",
@@ -6959,7 +6963,7 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 		});
 	}
 	center.append(&loading);
-	let label = gtk::Label::new(Some("起動中..."));
+	let label = gtk::Label::new(Some("データ取得"));
 	label.add_css_class("splash-text");
 	center.append(&label);
 	overlay.add_overlay(&center);
