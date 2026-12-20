@@ -6844,7 +6844,7 @@ fn build_ui_and_run(
 		#pending-file-name-row { background: alpha(currentColor, 0.08); border-radius: 4px; padding: 0 3px; }\n\
 		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); color: #222; border-radius: 4px; padding: 0 3px; }\n\
 		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n\
-		#pending-file-preview-text { font-family: monospace; font-size: 7pt; }\n\
+		#pending-file-preview-text { font-family: monospace; font-size: 7pt; background-color: #fff; color: #222; border-radius: 4px; padding: 4px; }\n\
 		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n\
 		#theme-card-selected { border: 2px solid currentColor; }\n\
 		paned > separator { background: transparent; border: none; box-shadow: none; min-width: 0px; min-height: 8px; }\n",
