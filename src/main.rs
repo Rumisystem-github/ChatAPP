@@ -2068,21 +2068,65 @@ fn animate_picture(
 	max_width: i32,
 	max_height: i32,
 ) {
-	let player = Rc::new(RefCell::new(GifStreamPlayer::new(
-		path.to_path_buf(),
-		Some((max_width, max_height)),
-	)));
+	//デコードは別スレッドでやる。GUIスレッドでやると、GIFのある場所を
+	//スクロールで通過するたびにフレームのデコードで引っかかる
+	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::mpsc::sync_channel;
+	let visible = std::sync::Arc::new(AtomicBool::new(false));
+	let alive = std::sync::Arc::new(AtomicBool::new(true));
+	let (sender, receiver) = sync_channel::<(Vec<u8>, i32, i32, i32, bool)>(1);
+	{
+		let visible = visible.clone();
+		let alive = alive.clone();
+		let path = path.to_path_buf();
+		std::thread::spawn(move || {
+			let mut player =
+				GifStreamPlayer::new(path, Some((max_width, max_height)));
+			while alive.load(Ordering::Relaxed) {
+				if visible.load(Ordering::Relaxed) {
+					if let Some(frame) = player.tick() {
+						//GUI側が受け取りきれていない分は捨てる(溜めない)
+						//Pixbuf自体はスレッド間を渡せないので画素だけ渡す
+						let data = (
+							frame.read_pixel_bytes().to_vec(),
+							frame.width(),
+							frame.height(),
+							frame.rowstride(),
+							frame.has_alpha(),
+						);
+						let _ = sender.try_send(data);
+					}
+				}
+				std::thread::sleep(Duration::from_millis(33));
+			}
+		});
+	}
 	let picture_weak = picture.downgrade();
 	glib::timeout_add_local(Duration::from_millis(33), move || {
 		let picture = match picture_weak.upgrade() {
 			Some(picture) => picture,
-			None => return glib::ControlFlow::Break,
+			None => {
+				alive.store(false, Ordering::Relaxed);
+				return glib::ControlFlow::Break;
+			}
 		};
 		//画面外のGIFはデコードしない(遷移や履歴で溜まると重くなる)
-		if picture_in_viewport(&picture) {
-			if let Some(frame) = player.borrow_mut().tick() {
-				picture.set_pixbuf(Some(&frame));
-			}
+		visible.store(picture_in_viewport(&picture), Ordering::Relaxed);
+		let mut latest = None;
+		while let Ok(frame) = receiver.try_recv() {
+			latest = Some(frame);
+		}
+		if let Some((data, width, height, rowstride, has_alpha)) = latest {
+			let frame = gdk_pixbuf::Pixbuf::from_bytes(
+				&glib::Bytes::from(&data),
+				gdk_pixbuf::Colorspace::Rgb,
+				has_alpha,
+				8,
+				width,
+				height,
+				rowstride,
+			);
+			picture.set_pixbuf(Some(&frame));
 		}
 		glib::ControlFlow::Continue
 	});
