@@ -698,13 +698,24 @@ pub fn http_download_url_to_file(
 	path: &std::path::Path,
 	progress: &dyn Fn(u64, Option<u64>),
 ) -> bool {
+	http_download_url_to_file_limited(url, path, progress, None)
+}
+
+//サイズ上限付き版。上限を超えるファイルは途中で打ち切って失敗にする
+//(動画サムネ取得のために巨大な動画全体を落とさないため)
+pub fn http_download_url_to_file_limited(
+	url: &str,
+	path: &std::path::Path,
+	progress: &dyn Fn(u64, Option<u64>),
+	max_len: Option<u64>,
+) -> bool {
 	let mut current = url.to_string();
 	for _ in 0..6 {
 		let (base, request_path) = match split_url(&current) {
 			Some(pair) => pair,
 			None => return false,
 		};
-		match download_once(&base, &request_path, path, progress) {
+		match download_once(&base, &request_path, path, progress, max_len) {
 			DownloadResult::Done => return true,
 			DownloadResult::Redirect(location) => {
 				if location.starts_with("http") {
@@ -732,6 +743,7 @@ fn download_once(
 	path: &str,
 	file_path: &std::path::Path,
 	progress: &dyn Fn(u64, Option<u64>),
+	max_len: Option<u64>,
 ) -> DownloadResult {
 	let (tls, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
 		(true, rest)
@@ -821,6 +833,11 @@ fn download_once(
 	if status != 200 {
 		return DownloadResult::Failed;
 	}
+	if let (Some(total), Some(max_len)) = (content_length, max_len) {
+		if total > max_len {
+			return DownloadResult::Failed;
+		}
+	}
 	let mut file = match std::fs::File::create(file_path) {
 		Ok(file) => file,
 		Err(_) => return DownloadResult::Failed,
@@ -872,6 +889,11 @@ fn download_once(
 						return DownloadResult::Failed;
 					}
 					received += take as u64;
+					if let Some(max_len) = max_len {
+						if received > max_len {
+							return DownloadResult::Failed;
+						}
+					}
 					progress(received, content_length);
 					pending.drain(..take);
 					if take == remaining {
@@ -897,6 +919,11 @@ fn download_once(
 				return DownloadResult::Failed;
 			}
 			received += pending.len() as u64;
+			if let Some(max_len) = max_len {
+				if received > max_len {
+					return DownloadResult::Failed;
+				}
+			}
 			progress(received, content_length);
 			pending.clear();
 			if let Some(total) = content_length {
@@ -1570,6 +1597,35 @@ mod tests {
 		let _ = std::fs::remove_file(&path);
 		assert_eq!(data.len(), 100000);
 		assert!(data.iter().all(|byte| *byte == 0xAB));
+	}
+
+	//サイズ上限を超えるファイルはダウンロードを失敗にする
+	#[test]
+	fn download_to_file_limited() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut buf = [0u8; 4096];
+			let _ = stream.read(&mut buf);
+			let _ = stream.write_all(
+				b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n",
+			);
+			let _ = stream.write_all(&vec![0xCDu8; 100000]);
+		});
+		let path = std::env::temp_dir().join(format!(
+			"rumichat-download-limited-test-{}.bin",
+			std::process::id()
+		));
+		let ok = http_download_url_to_file_limited(
+			&format!("http://127.0.0.1:{}/file.bin", port),
+			&path,
+			&|_, _| {},
+			Some(1000),
+		);
+		server.join().unwrap();
+		let _ = std::fs::remove_file(&path);
+		assert!(ok == false);
 	}
 
 	//モックサーバー相手に初期化→分割アップロード→完了まで通す
