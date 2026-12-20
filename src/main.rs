@@ -7320,12 +7320,15 @@ fn build_ui_and_run(
 	let left_box = plate::Plate::new(gtk::Orientation::Vertical, 0);
 	let left_header_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	left_header_box.set_widget_name("left-header");
+	//ホームでボタンが消えても縦幅が変わらないよう固定する
+	left_header_box.set_size_request(-1, 40);
 	let left_header = gtk::Label::new(Some("ホーム"));
 	left_header.set_halign(gtk::Align::Start);
 	left_header.set_ellipsize(pango::EllipsizeMode::End);
 	left_header.set_margin_start(10);
 	let left_menu_button = gtk::Button::with_label("☰");
 	left_menu_button.set_tooltip_text(Some("グループメニュー"));
+	left_menu_button.set_valign(gtk::Align::Center);
 	pack_start(&left_header_box, &left_header, true, true, 0);
 	pack_start(&left_header_box, &left_menu_button, false, false, 0);
 	pack_start(left_box.upcast_ref::<gtk::Box>(), &left_header_box, false, false, 0);
