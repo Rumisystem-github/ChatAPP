@@ -6084,6 +6084,20 @@ fn show_settings(app: &SharedApp) {
 		theme_box.append(&card);
 	}
 	theme_scroll.set_child(Some(&theme_box));
+	//縦ホイールを横スクロールへ変換する
+	{
+		let scroll_controller = gtk::EventControllerScroll::new(
+			gtk::EventControllerScrollFlags::VERTICAL,
+		);
+		let adjustment = theme_scroll.hadjustment();
+		scroll_controller.connect_scroll(move |_, _, dy| {
+			let value = (adjustment.value() + dy * 60.0)
+				.clamp(adjustment.lower(), adjustment.upper() - adjustment.page_size());
+			adjustment.set_value(value);
+			glib::Propagation::Stop
+		});
+		theme_scroll.add_controller(scroll_controller);
+	}
 	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
 	appearance_page.attach(&theme_scroll, 1, 1, 1, 1);
 	let shape_dropdown = gtk::DropDown::from_strings(&["円", "四角"]);
