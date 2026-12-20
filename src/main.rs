@@ -6781,9 +6781,7 @@ fn main() {
 	let auth = Auth { seed, fingerprint };
 
 	//待機表示しつつ認証確認とストリーミング接続
-	let wait_window = gtk::Window::new();
-	wait_window.set_title(Some("チャットクライアント"));
-	wait_window.set_child(Some(&gtk::Label::new(Some("接続しています…"))));
+	let wait_window = splash_window();
 	wait_window.present();
 	pump_main_context();
 	let self_root = match net::signed_api(&auth, &config.account_url, "GET", "/api/session/self", None)
@@ -6826,6 +6824,67 @@ fn main() {
 	wait_window.destroy();
 
 	build_ui_and_run(config, db, auth, self_user_id, self_display_name, first_stream);
+}
+
+//起動時のスプラッシュ画面。背景はsplash画像、中央にloading.gifと文言。
+//ウィンドウ自体は透過させ、後ろと合成される
+fn splash_window() -> gtk::Window {
+	let window = gtk::Window::new();
+	window.set_title(Some("チャットクライアント"));
+	window.set_default_size(512, 256);
+	window.set_resizable(false);
+	window.add_css_class("splash-window");
+	let css = gtk::CssProvider::new();
+	css.load_from_data(
+		".splash-window { background: transparent; } \
+		 .splash-text { color: #00695C; font-size: 14pt; font-weight: bold; }",
+	);
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
+			&css,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+		);
+	}
+	let overlay = gtk::Overlay::new();
+	//背景画像
+	let background_loader = gdk_pixbuf::PixbufLoader::new();
+	let _ = background_loader.write(include_bytes!("../asset/splash/supulash.png"));
+	let _ = background_loader.close();
+	if let Some(pixbuf) = background_loader.pixbuf() {
+		let background = gtk::Picture::for_pixbuf(&pixbuf);
+		background.set_content_fit(gtk::ContentFit::Cover);
+		overlay.set_child(Some(&background));
+	}
+	//中央にloading.gifと「サーバー接続中...」
+	let center = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+	center.set_halign(gtk::Align::Center);
+	center.set_valign(gtk::Align::Center);
+	let loading = gtk::Picture::new();
+	loading.set_size_request(64, 64);
+	let gif_loader = gdk_pixbuf::PixbufLoader::new();
+	let _ = gif_loader.write(include_bytes!("../asset/splash/loading.gif"));
+	let _ = gif_loader.close();
+	if let Some(animation) = gif_loader.animation() {
+		let iter = animation.iter(Some(std::time::SystemTime::now()));
+		loading.set_pixbuf(Some(&iter.pixbuf()));
+		let loading_weak = loading.downgrade();
+		glib::timeout_add_local(Duration::from_millis(50), move || {
+			let Some(loading) = loading_weak.upgrade() else {
+				return glib::ControlFlow::Break;
+			};
+			iter.advance(std::time::SystemTime::now());
+			loading.set_pixbuf(Some(&iter.pixbuf()));
+			glib::ControlFlow::Continue
+		});
+	}
+	center.append(&loading);
+	let label = gtk::Label::new(Some("サーバー接続中..."));
+	label.add_css_class("splash-text");
+	center.append(&label);
+	overlay.add_overlay(&center);
+	window.set_child(Some(&overlay));
+	window
 }
 
 fn build_ui_and_run(
