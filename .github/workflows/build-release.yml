@@ -947,19 +947,19 @@ jobs:
         run: |
           set -euo pipefail
           cd legacy
-          PKG_CONFIG_PATH="$(brew --prefix gtk+)/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/usr/local/lib/pkgconfig" cargo build --release
+          PKG_CONFIG_PATH="$(brew --prefix gtk+)/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/usr/local/lib/pkgconfig" make
       - name: ビルド (legacy / Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
           set -euo pipefail
           cd legacy
-          cargo build --release
+          make
       - name: 成果物をアップロード (legacy)
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
-          path: legacy/target/release/rumichat-legacy*
+          path: legacy/rumichat-legacy*
           if-no-files-found: error
           retention-days: 7
 
