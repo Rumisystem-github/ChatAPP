@@ -7146,7 +7146,11 @@ fn center_splash_macos(window: &gtk::Window) {
 
 #[cfg(target_os = "linux")]
 fn center_splash_linux(window: &gtk::Window) {
-	if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+	let backend = gdk::Display::default()
+		.map(|display| display.type_().name().to_string())
+		.unwrap_or_default();
+	eprintln!("splash center backend={}", backend);
+	if backend.contains("Wayland") {
 		//Waylandはアプリから位置を指定できない。
 		//対応コンポジタでは外部コマンドで中央へ寄せる
 		let title = "チャットクライアント";
@@ -7180,6 +7184,10 @@ fn center_splash_linux(window: &gtk::Window) {
 			let screen = XDefaultScreen(display);
 			let width = XDisplayWidth(display, screen);
 			let height = XDisplayHeight(display, screen);
+			eprintln!(
+				"splash center xid={} screen={}x{}",
+				xid, width, height
+			);
 			XMoveWindow(display, xid, (width - 512) / 2, (height - 256) / 2);
 			XFlush(display);
 			XCloseDisplay(display);
