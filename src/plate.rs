@@ -12,6 +12,8 @@ thread_local! {
 		const { RefCell::new(None) };
 	//AuroraGlassテーマのときだけぼかしを描く
 	static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+	//背景の世代。変更のたびに増やしてテクスチャキャッシュを無効化する
+	static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -22,6 +24,7 @@ pub fn set_background_pixbuf(pixbuf: Option<gtk::gdk_pixbuf::Pixbuf>) {
 	BACKGROUND.with(|background| {
 		*background.borrow_mut() = pixbuf;
 	});
+	GENERATION.with(|generation| generation.set(generation.get() + 1));
 }
 
 //単色背景
@@ -124,12 +127,12 @@ fn background_pixbuf() -> gtk::gdk_pixbuf::Pixbuf {
 //背景テクスチャ。ぼかし自体はGSKのblurノードでGPU側にやらせる
 fn background_texture() -> gdk::Texture {
 	thread_local! {
-		static TEXTURE: RefCell<Option<(usize, gdk::Texture)>> =
+		static TEXTURE: RefCell<Option<(u64, gdk::Texture)>> =
 			const { RefCell::new(None) };
 	}
 	let pixbuf = background_pixbuf();
 	//同じpixbufならテクスチャを使い回す(毎フレームのアップロード回避)
-	let key = pixbuf.as_ptr() as usize;
+	let key = GENERATION.with(|generation| generation.get());
 	if let Some(texture) = TEXTURE.with(|cache| {
 		cache
 			.borrow()
