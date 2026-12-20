@@ -946,13 +946,20 @@ jobs:
           curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest \
             | tar -xvj -C "$HOME/micromamba" bin/micromamba
           export MAMBA_ROOT_PREFIX="$HOME/micromamba"
-          # libintl-develは明示する。glibの.pcが-lintlを要求するが、
-          # ランタイムだけではlibintl.dylib(リンク名)が無いため
+          # 開発用ファイルが別パッケージに分かれているものは明示する。
+          # libpango-devel(pango.pc)・zlib/expat(.pc)・
+          # glib(glibconfig.h)・libintl-devel(libintl.dylibリンク名)
           CONDA_SUBDIR=osx-64 "$HOME/micromamba/bin/micromamba" create -y \
             -p "$PWD/.conda-legacy-x86_64" -c conda-forge --platform osx-64 \
-            gtk2 pkg-config libintl-devel
+            gtk2 pkg-config libpango-devel zlib expat glib libintl-devel
+          # glib系は版付きdylibしか入らないのでリンク名を張る
+          for lib in glib gio gobject gmodule gthread; do
+            ln -sf "lib${lib}-2.0.0.dylib" \
+              ".conda-legacy-x86_64/lib/lib${lib}-2.0.dylib"
+          done
           ls .conda-legacy-x86_64/lib/libgtk-quartz-2.0.dylib \
-            .conda-legacy-x86_64/lib/libintl.dylib
+            .conda-legacy-x86_64/lib/libintl.dylib \
+            .conda-legacy-x86_64/lib/glib-2.0/include/glibconfig.h
       - name: MSYS2 (Windows / GTK2)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
