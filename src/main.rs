@@ -380,6 +380,8 @@ struct App {
 	font_css: gtk::CssProvider,
 	theme_name: String,
 	theme_css: gtk::CssProvider,
+	group_icon_shape: String,
+	group_icon_css: gtk::CssProvider,
 	auth: Auth,
 	window: gtk::Window,
 	group_bar: gtk::Box,
@@ -5811,6 +5813,26 @@ fn apply_theme(app: &SharedApp, theme_name: &str) {
 	app.borrow().window.queue_draw();
 }
 
+fn apply_group_icon_shape(app: &SharedApp, shape: &str) {
+	let (css_provider, db) = {
+		let mut borrowed = app.borrow_mut();
+		borrowed.group_icon_shape = shape.to_string();
+		(borrowed.group_icon_css.clone(), borrowed.db.clone())
+	};
+	let radius = if shape == "square" { "5px" } else { "999px" };
+	css_provider.load_from_data(&format!(
+		"#group-icon, #group-icon-selected {{ border-radius: {radius}; }}"
+	));
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
+			&css_provider,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+		);
+	}
+	let _ = db.setting_set("group_icon_shape", shape);
+}
+
 fn apply_font(app: &SharedApp, font_family: &str) {
 	let (css_provider, db) = {
 		let mut borrowed = app.borrow_mut();
@@ -5958,6 +5980,36 @@ fn show_settings(app: &SharedApp) {
 	theme_scroll.set_child(Some(&theme_box));
 	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
 	appearance_page.attach(&theme_scroll, 1, 1, 1, 1);
+	let shape_dropdown = gtk::DropDown::from_strings(&["円", "四角"]);
+	shape_dropdown.set_hexpand(true);
+	shape_dropdown.set_selected(
+		if app.borrow().group_icon_shape == "square" {
+			1
+		} else {
+			0
+		},
+	);
+	appearance_page.attach(
+		&settings_row_label("グループアイコンの形状"),
+		0,
+		2,
+		1,
+		1,
+	);
+	appearance_page.attach(&shape_dropdown, 1, 2, 1, 1);
+	{
+		let app = app.clone();
+		shape_dropdown.connect_selected_notify(move |dropdown| {
+			apply_group_icon_shape(
+				&app,
+				if dropdown.selected() == 1 {
+					"square"
+				} else {
+					"circle"
+				},
+			);
+		});
+	}
 	notebook.append_page(
 		&appearance_page,
 		Some(&gtk::Label::new(Some("外観"))),
@@ -6535,13 +6587,37 @@ fn build_ui_and_run(
 	self_display_name: String,
 	first_stream: net::StreamKind,
 ) {
-	//CSSはテーマ適用時に読み込む
+	//テーマに依らないアプリ固有の骨格CSS。テーマ(AuroraGlass・外部テーマ)は
+	//APPLICATION優先度で当てるので、その一段下に置いて色や形はテーマに譲る。
+	//これが無いとシステムテーマ時に添付タイルや選択中カードの枠まで消える
 	let css = gtk::CssProvider::new();
+	css.load_from_data(
+		"\
+		.plate { border: 1px solid alpha(currentColor, 0.18); border-radius: 5px; }\n\
+		#group-icon, #group-icon-selected { padding: 0; border-radius: 999px; font-weight: bold; }\n\
+		#group-icon { border: 2px solid transparent; }\n\
+		#group-icon-selected { border: 2px solid currentColor; }\n\
+		#chat-title { font-weight: bold; font-size: 14pt; }\n\
+		#left-header { border-bottom: 1px solid alpha(currentColor, 0.18); }\n\
+		#left-list row:selected label { font-weight: bold; }\n\
+		#message-row-editing { background: alpha(currentColor, 0.12); border-radius: 5px; }\n\
+		#entry-scroll { border: 1px solid alpha(currentColor, 0.35); border-radius: 6px; }\n\
+		#entry-placeholder { opacity: 0.55; }\n\
+		#pending-file-tile, #pending-file-tile-image { border: 1px solid alpha(currentColor, 0.35); border-radius: 8px; padding: 4px; }\n\
+		#pending-file-name { font-size: 9pt; opacity: 0.7; }\n\
+		#pending-file-name-row { background: alpha(currentColor, 0.08); border-radius: 4px; padding: 0 3px; }\n\
+		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); color: #222; border-radius: 4px; padding: 0 3px; }\n\
+		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n\
+		#pending-file-preview-text { font-family: monospace; font-size: 7pt; }\n\
+		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n\
+		#theme-card-selected { border: 2px solid currentColor; }\n\
+		paned > separator { background: transparent; border: none; box-shadow: none; min-width: 0px; min-height: 8px; }\n",
+	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
 			&display,
 			&css,
-			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION - 1,
 		);
 	}
 
@@ -6780,6 +6856,10 @@ fn build_ui_and_run(
 			.setting_get("theme")
 			.unwrap_or_else(|| "AuroraGlass".to_string()),
 		theme_css: gtk::CssProvider::new(),
+		group_icon_shape: db
+			.setting_get("group_icon_shape")
+			.unwrap_or_else(|| "circle".to_string()),
+		group_icon_css: gtk::CssProvider::new(),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
@@ -7126,6 +7206,8 @@ fn build_ui_and_run(
 		apply_font(&app, &font_family);
 		let theme_name = app.borrow().theme_name.clone();
 		apply_theme(&app, &theme_name);
+		let group_icon_shape = app.borrow().group_icon_shape.clone();
+		apply_group_icon_shape(&app, &group_icon_shape);
 	}
 	window.present();
 	app.borrow().rebuild_member_icons();
