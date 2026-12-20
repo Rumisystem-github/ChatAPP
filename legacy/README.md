@@ -8,5 +8,4 @@ TLSだけは最新を使う。
 - Windows XPまで
 - Linuxは対象外
 
-GTK3ではXP / macOS 10.0に届かないため、UIはプラットフォーム別
-(Windows: Win32、macOS: Carbon) かGTK2系を検討する。
+UIはGTK2を使う。
