@@ -514,6 +514,30 @@ fn pack_start(
 	parent.append(child);
 }
 
+//横スクロール領域で縦ホイールを横スクロールへ変換する。
+//Linuxでは縦ホイールが横スクロールへ回らないため。
+//中身が収まっているときと端まで来たときは親へ渡す
+fn add_vertical_wheel_to_horizontal_scroll(scroll: &gtk::ScrolledWindow) {
+	let scroll_controller = gtk::EventControllerScroll::new(
+		gtk::EventControllerScrollFlags::VERTICAL,
+	);
+	let adjustment = scroll.hadjustment();
+	scroll_controller.connect_scroll(move |_, _, dy| {
+		let lower = adjustment.lower();
+		let upper = (adjustment.upper() - adjustment.page_size()).max(lower);
+		if upper <= lower {
+			return glib::Propagation::Proceed;
+		}
+		let value = (adjustment.value() + dy * 60.0).clamp(lower, upper);
+		if value == adjustment.value() {
+			return glib::Propagation::Proceed;
+		}
+		adjustment.set_value(value);
+		glib::Propagation::Stop
+	});
+	scroll.add_controller(scroll_controller);
+}
+
 //Container::childrenの代替
 fn children_of(widget: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
 	let mut list = Vec::new();
@@ -6084,20 +6108,7 @@ fn show_settings(app: &SharedApp) {
 		theme_box.append(&card);
 	}
 	theme_scroll.set_child(Some(&theme_box));
-	//縦ホイールを横スクロールへ変換する
-	{
-		let scroll_controller = gtk::EventControllerScroll::new(
-			gtk::EventControllerScrollFlags::VERTICAL,
-		);
-		let adjustment = theme_scroll.hadjustment();
-		scroll_controller.connect_scroll(move |_, _, dy| {
-			let value = (adjustment.value() + dy * 60.0)
-				.clamp(adjustment.lower(), adjustment.upper() - adjustment.page_size());
-			adjustment.set_value(value);
-			glib::Propagation::Stop
-		});
-		theme_scroll.add_controller(scroll_controller);
-	}
+	add_vertical_wheel_to_horizontal_scroll(&theme_scroll);
 	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
 	appearance_page.attach(&theme_scroll, 1, 1, 1, 1);
 	let shape_dropdown = gtk::DropDown::from_strings(&["円", "四角"]);
@@ -6873,6 +6884,7 @@ fn build_ui_and_run(
 	group_bar.set_margin_top(10);
 	group_bar.set_margin_bottom(10);
 	bar_scroll.set_child(Some(&group_bar));
+	add_vertical_wheel_to_horizontal_scroll(&bar_scroll);
 	pack_start(top_bar.upcast_ref::<gtk::Box>(), &bar_scroll, true, true, 0);
 	pack_start(top_bar.upcast_ref::<gtk::Box>(), 
 		&gtk::Separator::new(gtk::Orientation::Vertical),
@@ -6988,6 +7000,7 @@ fn build_ui_and_run(
 	member_icon_box.set_margin_bottom(4);
 	member_icon_box.set_margin_end(10);
 	member_icon_scroll.set_child(Some(&member_icon_box));
+	add_vertical_wheel_to_horizontal_scroll(&member_icon_scroll);
 	pack_start(&chat_header, &member_icon_scroll, true, true, 0);
 	let chat_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
 	chat_plate.set_margin_start(5);
@@ -7070,6 +7083,7 @@ fn build_ui_and_run(
 	let pending_file_bar = gtk::ScrolledWindow::new();
 	pending_file_bar.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	pending_file_bar.set_child(Some(&pending_file_box));
+	add_vertical_wheel_to_horizontal_scroll(&pending_file_bar);
 	pending_file_bar.set_visible(false);
 	let entry_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
 	entry_plate.set_margin_start(5);
