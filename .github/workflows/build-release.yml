@@ -912,7 +912,8 @@ jobs:
           - name: macos-legacy-arm64
             os: macos-latest
           - name: macos-legacy-x86_64
-            os: macos-13
+            # macos-13は廃止済みでジョブが始まらない
+            os: macos-15-intel
           - name: windows-legacy-x86_64
             os: windows-latest
             msystem: UCRT64
