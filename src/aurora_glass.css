@@ -163,3 +163,5 @@ scrollbar slider {
 scrollbar slider:hover { background: rgba(131, 131, 131, 0.55); }
 separator { background: @plate_border; }
 link { color: @link; }
+
+#theme-card-selected { border: 2px solid #333; }

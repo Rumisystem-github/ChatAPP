@@ -5683,6 +5683,177 @@ fn theme_choice_list() -> Vec<(String, String)> {
 	choice_list
 }
 
+//テーマのプレビュー画像を生成する。実際のテーマCSSから色を拾って
+//ミニチュアの画面(上バー・一覧・チャット・ボタン)を描く
+fn theme_preview_pixbuf(theme_value: &str) -> gdk_pixbuf::Pixbuf {
+	let width = 192;
+	let height = 120;
+	let surface =
+		cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
+			.expect("プレビュー用サーフェス");
+	let context = cairo::Context::new(&surface).expect("プレビュー用コンテキスト");
+	let aurora = theme_value == "AuroraGlass";
+	//色:背景・面・アクセント
+	let (bg, plate, accent) = if aurora {
+		((0.96, 0.98, 0.98), (1.0, 1.0, 1.0), (0.99, 0.72, 0.82))
+	} else if theme_value == "system" {
+		((0.94, 0.94, 0.94), (1.0, 1.0, 1.0), (0.21, 0.52, 0.89))
+	} else {
+		let css = std::fs::read_to_string(theme_value).unwrap_or_default();
+		let color_list = css_hex_color_list(&css);
+		let bg = color_list
+			.iter()
+			.copied()
+			.find(|color| color.0 + color.1 + color.2 > 2.4)
+			.unwrap_or((0.94, 0.94, 0.94));
+		let accent = color_list
+			.iter()
+			.copied()
+			.max_by(|a, b| {
+				let saturation = |color: &(f64, f64, f64)| {
+					color.0.max(color.1).max(color.2)
+						- color.0.min(color.1).min(color.2)
+				};
+				saturation(a)
+					.partial_cmp(&saturation(b))
+					.unwrap_or(std::cmp::Ordering::Equal)
+			})
+			.unwrap_or((0.21, 0.52, 0.89));
+		(bg, (1.0, 1.0, 1.0), accent)
+	};
+	//背景
+	if aurora {
+		let gradient = cairo::LinearGradient::new(0.0, 0.0, width as f64, height as f64);
+		gradient.add_color_stop_rgb(0.0, 0.85, 1.0, 0.92);
+		gradient.add_color_stop_rgb(0.5, 0.92, 0.95, 1.0);
+		gradient.add_color_stop_rgb(1.0, 1.0, 0.88, 0.93);
+		let _ = context.set_source(&gradient);
+	} else {
+		context.set_source_rgb(bg.0, bg.1, bg.2);
+	}
+	context.rectangle(0.0, 0.0, width as f64, height as f64);
+	let _ = context.fill();
+	//PLATE風の面
+	let draw_plate = |x: f64, y: f64, w: f64, h: f64| {
+		context.set_source_rgba(plate.0, plate.1, plate.2, if aurora { 0.55 } else { 1.0 });
+		rounded_rect(&context, x, y, w, h, 5.0);
+		let _ = context.fill_preserve();
+		context.set_source_rgba(0.51, 0.51, 0.51, 0.35);
+		context.set_line_width(1.0);
+		let _ = context.stroke();
+	};
+	draw_plate(6.0, 6.0, 180.0, 22.0);
+	draw_plate(6.0, 34.0, 52.0, 80.0);
+	draw_plate(64.0, 34.0, 122.0, 58.0);
+	draw_plate(64.0, 98.0, 122.0, 16.0);
+	//グループの円
+	for i in 0..4 {
+		let cx = 20.0 + i as f64 * 24.0;
+		if i == 1 {
+			context.set_source_rgb(accent.0, accent.1, accent.2);
+		} else {
+			context.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+		}
+		context.arc(cx, 17.0, 8.0, 0.0, std::f64::consts::TAU);
+		let _ = context.fill_preserve();
+		context.set_source_rgba(0.51, 0.51, 0.51, 0.35);
+		let _ = context.stroke();
+	}
+	//一覧の選択行と文字の線
+	context.set_source_rgba(accent.0, accent.1, accent.2, 0.45);
+	rounded_rect(&context, 9.0, 52.0, 46.0, 12.0, 3.0);
+	let _ = context.fill();
+	context.set_source_rgba(0.2, 0.2, 0.2, 0.55);
+	for (x, y, w) in [
+		(12.0, 42.0, 34.0),
+		(12.0, 72.0, 28.0),
+		(72.0, 44.0, 60.0),
+		(72.0, 58.0, 92.0),
+		(72.0, 70.0, 74.0),
+		(72.0, 104.0, 70.0),
+	] {
+		rounded_rect(&context, x, y, w, 4.0, 2.0);
+		let _ = context.fill();
+	}
+	//送信ボタン
+	context.set_source_rgb(accent.0, accent.1, accent.2);
+	rounded_rect(&context, 152.0, 100.0, 28.0, 12.0, 3.0);
+	let _ = context.fill();
+	drop(context);
+	//cairoのARGB32(リトルエンディアンBGRA)からPixbufへ
+	let stride = surface.stride();
+	let data = surface.take_data().expect("プレビューデータ");
+	let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+	for y in 0..height {
+		for x in 0..width {
+			let offset = (y * stride + x * 4) as usize;
+			rgba.extend_from_slice(&[
+				data[offset + 2],
+				data[offset + 1],
+				data[offset],
+				data[offset + 3],
+			]);
+		}
+	}
+	gdk_pixbuf::Pixbuf::from_bytes(
+		&glib::Bytes::from(&rgba),
+		gdk_pixbuf::Colorspace::Rgb,
+		true,
+		8,
+		width,
+		height,
+		width * 4,
+	)
+}
+
+fn rounded_rect(context: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+	context.new_sub_path();
+	context.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+	context.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+	context.arc(
+		x + r,
+		y + h - r,
+		r,
+		std::f64::consts::FRAC_PI_2,
+		std::f64::consts::PI,
+	);
+	context.arc(
+		x + r,
+		y + r,
+		r,
+		std::f64::consts::PI,
+		std::f64::consts::PI * 1.5,
+	);
+	context.close_path();
+}
+
+//CSS中の#RRGGBBを拾う
+fn css_hex_color_list(css: &str) -> Vec<(f64, f64, f64)> {
+	let bytes = css.as_bytes();
+	let mut color_list = Vec::new();
+	let mut i = 0;
+	while i + 7 <= bytes.len() {
+		if bytes[i] == b'#'
+			&& bytes[i + 1..i + 7]
+				.iter()
+				.all(|byte| byte.is_ascii_hexdigit())
+		{
+			let parse = |range: std::ops::Range<usize>| {
+				u8::from_str_radix(&css[range], 16).unwrap_or(0) as f64 / 255.0
+			};
+			color_list.push((
+				parse(i + 1..i + 3),
+				parse(i + 3..i + 5),
+				parse(i + 5..i + 7),
+			));
+			i += 7;
+		} else {
+			i += 1;
+		}
+	}
+	color_list
+}
+
 fn apply_theme(app: &SharedApp, theme_name: &str) {
 	let (css_provider, db) = {
 		let mut borrowed = app.borrow_mut();
@@ -5826,32 +5997,44 @@ fn show_settings(app: &SharedApp) {
 	appearance_page.attach(&settings_row_label("フォント"), 0, 0, 1, 1);
 	appearance_page.attach(&font_dropdown, 1, 0, 1, 1);
 	let theme_choice_list = theme_choice_list();
-	let theme_label_list: Vec<&str> = theme_choice_list
-		.iter()
-		.map(|(label, _)| label.as_str())
-		.collect();
-	let theme_dropdown = gtk::DropDown::from_strings(&theme_label_list);
-	theme_dropdown.set_hexpand(true);
-	{
-		let current = app.borrow().theme_name.clone();
-		let index = theme_choice_list
-			.iter()
-			.position(|(_, value)| *value == current)
-			.unwrap_or(0);
-		theme_dropdown.set_selected(index as u32);
-	}
-	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
-	appearance_page.attach(&theme_dropdown, 1, 1, 1, 1);
-	{
-		let app = app.clone();
-		theme_dropdown.connect_selected_notify(move |dropdown| {
-			if let Some((_, value)) =
-				theme_choice_list.get(dropdown.selected() as usize)
-			{
-				apply_theme(&app, value);
+	//テーマは横スクロールのプレビューカードで選ぶ
+	let theme_scroll = gtk::ScrolledWindow::new();
+	theme_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+	theme_scroll.set_hexpand(true);
+	let theme_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+	theme_box.set_margin_start(4);
+	theme_box.set_margin_end(4);
+	theme_box.set_margin_top(4);
+	theme_box.set_margin_bottom(4);
+	let current_theme = app.borrow().theme_name.clone();
+	for (label, value) in &theme_choice_list {
+		let card_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+		let picture = gtk::Picture::for_pixbuf(&theme_preview_pixbuf(value));
+		picture.set_size_request(192, 120);
+		card_box.append(&picture);
+		card_box.append(&gtk::Label::new(Some(label)));
+		let card = gtk::Button::new();
+		card.set_child(Some(&card_box));
+		if *value == current_theme {
+			card.set_widget_name("theme-card-selected");
+		}
+		let app_card = app.clone();
+		let value = value.clone();
+		let theme_box_weak = theme_box.downgrade();
+		card.connect_clicked(move |clicked| {
+			apply_theme(&app_card, &value);
+			if let Some(theme_box) = theme_box_weak.upgrade() {
+				for child in children_of(&theme_box) {
+					child.set_widget_name("");
+				}
 			}
+			clicked.set_widget_name("theme-card-selected");
 		});
+		theme_box.append(&card);
 	}
+	theme_scroll.set_child(Some(&theme_box));
+	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
+	appearance_page.attach(&theme_scroll, 1, 1, 1, 1);
 	notebook.append_page(
 		&appearance_page,
 		Some(&gtk::Label::new(Some("外観"))),
