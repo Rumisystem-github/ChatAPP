@@ -321,7 +321,7 @@ jobs:
         shell: bash
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          MACOSX_DEPLOYMENT_TARGET: "10.13"
         run: |
           set -euo pipefail
           # テストはネイティブ(arm64)だけ回す
@@ -340,7 +340,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           # 成果物が最新OS専用にならないよう下限を指定する
           # (Homebrewのdylib自体の下限がこれより高い場合はそちらが効く)
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          MACOSX_DEPLOYMENT_TARGET: "10.13"
           # dylibbundlerがinstall_nameを書き換えるため、ヘッダに
           # 余白を確保する。無いと"larger updated load commands do not fit"で落ちる
           RUSTFLAGS: "-C link-arg=-Wl,-headerpad_max_install_names"
@@ -777,7 +777,7 @@ jobs:
             <key>CFBundleVersion</key>
             <string>${VERSION}</string>
             <key>LSMinimumSystemVersion</key>
-            <string>12.0</string>
+            <string>10.13</string>
             <key>NSHighResolutionCapable</key>
             <true/>
           </dict>
