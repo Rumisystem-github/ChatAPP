@@ -7390,6 +7390,8 @@ fn build_ui_and_run(
 	//チャットペイン
 	let chat_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
 	let chat_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+	//左ヘッダーと縦幅を揃える。メンバーアイコンの有無でも変わらない
+	chat_header.set_size_request(-1, 40);
 	let chat_title = gtk::Label::new(Some(""));
 	chat_title.set_widget_name("chat-title");
 	chat_title.set_halign(gtk::Align::Start);
@@ -7397,8 +7399,6 @@ fn build_ui_and_run(
 	chat_title.set_ellipsize(pango::EllipsizeMode::End);
 	chat_title.set_max_width_chars(24);
 	chat_title.set_margin_start(10);
-	chat_title.set_margin_top(10);
-	chat_title.set_margin_bottom(10);
 	pack_start(&chat_header, &chat_title, false, false, 0);
 	//グループ部屋のときだけ部屋名の横にメンバーアイコンを並べる。
 	//人数が多いときは横スクロールで見る
