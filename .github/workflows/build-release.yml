@@ -139,8 +139,10 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            # 成果物のglibc要求を上げすぎないよう22.04でビルドする
-            os: ubuntu-22.04
+            # 選択可能ラベル(set_selectable)はGTK 4.8で再追加された機能で、
+            # ubuntu-22.04のGTK 4.6では使えないため24.04(GTK 4.14)でビルドする。
+            # 代償として成果物のglibc要求は2.39になる
+            os: ubuntu-24.04
           - name: macos-universal
             # arm64ランナーでarm64+x86_64のFatバイナリを作る。
             # IntelランナーはHomebrewボトルが無く依存が全部
@@ -161,7 +163,7 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > source.tar.gz
           tar -xzf source.tar.gz --strip-components=1
 
-      # ---- OSごとの依存(GTK3 / OpenSSL) ----
+      # ---- OSごとの依存(GTK4 / OpenSSL) ----
       # actions/cacheはgitチェックアウト不要なのでSHA-256リポジトリでも使える。
       # キーはOS+対象ファイルのハッシュで、古いキャッシュはrestore-keysの
       # 前方一致で拾いつつ、内容が変われば新しいキーで保存し直す
@@ -170,9 +172,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/apt-cache
-          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/build-release.yml') }}
+          key: apt-gtk4-${{ runner.os }}-${{ hashFiles('.github/workflows/build-release.yml') }}
           restore-keys: |
-            apt-${{ runner.os }}-
+            apt-gtk4-${{ runner.os }}-
 
       - name: 依存を入れる (Linux)
         if: runner.os == 'Linux'
@@ -183,7 +185,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             -o Dir::Cache::archives="$HOME/apt-cache" \
-            pkg-config libgtk-3-dev libssl-dev ca-certificates zstd
+            pkg-config libgtk-4-dev libssl-dev ca-certificates zstd
           # キャッシュ保存用に所有権をrunnerへ戻し、lockは除く
           sudo chown -R "$(id -u):$(id -g)" ~/apt-cache
           rm -f ~/apt-cache/lock ~/apt-cache/partial/*
@@ -193,18 +195,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-${{ matrix.name }}-${{ hashFiles('.github/workflows/build-release.yml') }}
+          key: brew-gtk4-${{ matrix.name }}-${{ hashFiles('.github/workflows/build-release.yml') }}
           restore-keys: |
-            brew-${{ matrix.name }}-
+            brew-gtk4-${{ matrix.name }}-
 
       - name: condaキャッシュ (macOS x86_64依存)
         if: runner.os == 'macOS'
         uses: actions/cache@v4
         with:
           path: ~/micromamba/pkgs
-          key: conda-osx-64-${{ hashFiles('.github/workflows/build-release.yml') }}
+          key: conda-gtk4-osx-64-${{ hashFiles('.github/workflows/build-release.yml') }}
           restore-keys: |
-            conda-osx-64-
+            conda-gtk4-osx-64-
 
       - name: 依存を入れる (macOS / arm64 + x86_64)
         if: runner.os == 'macOS'
@@ -213,7 +215,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           set -euo pipefail
-          formulae="gtk+3 openssl@3 pkg-config dylibbundler ca-certificates adwaita-icon-theme hicolor-icon-theme librsvg"
+          formulae="gtk4 openssl@3 pkg-config dylibbundler ca-certificates adwaita-icon-theme hicolor-icon-theme librsvg"
           # arm64用 (/opt/homebrew)
           # shellcheck disable=SC2086
           /opt/homebrew/bin/brew install $formulae
@@ -247,9 +249,9 @@ jobs:
           # libintl.dylib(リンク名)が無くてldが落ちるため
           CONDA_SUBDIR=osx-64 "$HOME/micromamba/bin/micromamba" create -y \
             -p "$PWD/.conda-x86_64" -c conda-forge --platform osx-64 \
-            gtk3 "openssl=3" pkg-config librsvg libintl-devel \
+            gtk4 "openssl=3" pkg-config librsvg libintl-devel \
             adwaita-icon-theme hicolor-icon-theme ca-certificates
-          ls .conda-x86_64/lib/libgtk-3.dylib .conda-x86_64/lib/libssl.dylib \
+          ls .conda-x86_64/lib/libgtk-4.dylib .conda-x86_64/lib/libssl.dylib \
             .conda-x86_64/lib/libintl.dylib
 
       - name: 依存を入れる (Windows / MSYS2 UCRT64)
@@ -261,7 +263,7 @@ jobs:
           update: true
           cache: true
           install: >-
-            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-gtk4
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-gcc
@@ -297,11 +299,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # v2: macOS arm64がopenssl@4にリンクした古いビルド成果物を
-          # 引き継がないためキーを切り替えた (issue #6)
-          key: cargo-v2-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          # v3: GTK3時代のビルド成果物を引き継がないためキーを切り替えた
+          # (issue #24。v2はmacOS arm64のopenssl@4リンク対策だった)
+          key: cargo-v3-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-v2-${{ matrix.name }}-
+            cargo-v3-${{ matrix.name }}-
 
       # ---- ビルド ----
       - name: テスト (Linux)
@@ -324,7 +326,7 @@ jobs:
           set -euo pipefail
           # テストはネイティブ(arm64)だけ回す
           openssl_prefix="$(/opt/homebrew/bin/brew --prefix openssl@3)"
-          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
+          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk4)"
           PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
           OPENSSL_DIR="${openssl_prefix}" \
           OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
@@ -370,7 +372,7 @@ jobs:
           }
           # ---- arm64 ----
           openssl_prefix="$(/opt/homebrew/bin/brew --prefix openssl@3)"
-          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk+3)"
+          gtk_prefix="$(/opt/homebrew/bin/brew --prefix gtk4)"
           PKG_CONFIG_PATH="${openssl_prefix}/lib/pkgconfig:${gtk_prefix}/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" \
           OPENSSL_DIR="${openssl_prefix}" \
           OPENSSL_LIB_DIR="${openssl_prefix}/lib" \
@@ -438,7 +440,12 @@ jobs:
           mkdir -p "dist/${dist}/share/ssl/certs"
           cp /etc/ssl/certs/ca-certificates.crt \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
-          # GTK3 / OpenSSLは実行環境のシステムライブラリを使う
+          # UDEV Gothic(Regular/Bold)を同梱する。起動時に
+          # setup_bundled_fontがfontconfigへ向き先を教える
+          mkdir -p "dist/${dist}/share/fonts"
+          cp asset/font/UDEVGothic-Regular.ttf asset/font/UDEVGothic-Bold.ttf \
+            asset/font/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
+          # GTK4 / OpenSSLは実行環境のシステムライブラリを使う
           tar -I 'zstd -T0 -19' -cf "dist/${dist}.tar.zst" -C dist "${dist}"
           rm -rf "dist/${dist}"
 
@@ -470,18 +477,20 @@ jobs:
             local stage="stage_${arch_name}"
             mkdir -p "${stage}/lib"
             cp "${binary}" "${stage}/rumichat"
-            # dlopenモジュール類を同梱する。gioだけは無くてもよい
-            # (glib-networking等が無いと存在せず、arm64側にも実体は無い。
+            # dlopenモジュール類を同梱する。gtk-4.0とgioは無くてもよい
+            # (プラットフォームIMはGTK4ではlibgtk本体組み込みで、
+            # モジュールディレクトリ自体が無い構成がある。
+            # gioもglib-networking等が無いと存在せず、
             # TLSはOpenSSL直結でGIOモジュールを使わないため実害なし)
             local module_dir
             for module_dir in \
               "${dep_prefix}/lib/gdk-pixbuf-2.0" \
-              "${dep_prefix}/lib/gtk-3.0" \
+              "${dep_prefix}/lib/gtk-4.0" \
               "${dep_prefix}/lib/gio"; do
               if [ -d "$module_dir" ]; then
                 cp -RL "$module_dir" "${stage}/lib/"
-              elif [ "$module_dir" = "${dep_prefix}/lib/gio" ]; then
-                echo "gioモジュール無し (${arch_name}): $module_dir"
+              elif [ "$module_dir" != "${dep_prefix}/lib/gdk-pixbuf-2.0" ]; then
+                echo "モジュール無し (${arch_name}): $module_dir"
               else
                 echo "::error::モジュールが見つからない (${arch_name}): $module_dir"
                 exit 1
@@ -537,7 +546,7 @@ jobs:
           # x86_64のみ (arm64はシステム版使用か依存なし)、
           # libdatrie/libthai/libbrotli*/libX11系はarm64のみ
           # (x86_64側は依存なし)、libpcre2-8は命名差で両方存在、
-          # printbackend-cupsはarm64のみ (conda gtk3に無く、印刷機能も無い)。
+          # printbackend-cupsはarm64のみ (conda gtk4に無く、印刷機能も無い)。
           # 本当に欠けている場合は下の参照検証で落とす
           (cd stage_arm64/lib && find . -type f) > /tmp/arm_files.txt
           (cd stage_x86_64/lib && find . -type f) > /tmp/x86_files.txt
@@ -566,17 +575,29 @@ jobs:
               cp "$x86_file" "dist/${dist}/lib/${rel}"
             fi
           done < /tmp/all_files.txt
-          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
-          find "dist/${dist}/lib" -name '*.cache' \
-            -exec sed -i '' \
-              -e "s|${arm_prefix}/lib|@EXE_DIR@/lib|g" \
-              -e "s|${x86_prefix}/lib|@EXE_DIR@/lib|g" {} +
+          # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える。
+          # loaders.cacheはHomebrewのCellar配下
+          # (/opt/homebrew/Cellar/<formula>/<版>/lib/...)を指すことがあり、
+          # prefix単純置換では残ってしまう。配布先にそのパスは無く
+          # ローダーが読めなくなるので、lib/gdk-pixbuf-2.0・
+          # lib/gtk-4.0・share/localeより前をまとめて@EXE_DIR@に正規化する
+          DIST_DIR="dist/${dist}" python3 - <<'PY'
+          import os, pathlib, re
+          lib = pathlib.Path(os.environ["DIST_DIR"]) / "lib"
+          for cache in lib.rglob("*.cache"):
+              text = cache.read_text(errors="ignore")
+              text = re.sub(r'/[^\s":]*/lib/(gtk-4\.0|gdk-pixbuf-2\.0)/',
+                            r'@EXE_DIR@/lib/\1/', text)
+              text = re.sub(r'/[^\s":]*/share/locale',
+                            '@EXE_DIR@/share/locale', text)
+              cache.write_text(text)
+          PY
           echo "本体のアーキテクチャ: $(lipo -info "dist/${dist}/rumichat")"
           # 参照検証: 全Mach-Oについて、archごとに
           # @executable_path/../Resources/lib/... の参照先が存在し、
           # そのarchを含むことを確かめる。ビルド環境の絶対パス参照が
-          # 残っていたら落とす。loaders.cache / immodules.cacheが
-          # 参照するモジュールは両arch入り (Fat) であることも確かめる
+          # 残っていたら落とす。loaders.cacheが参照するモジュールは
+          # 両arch入り (Fat) であることも確かめる
           DIST_DIR="dist/${dist}" python3 - <<'PY'
           import os, re, subprocess, sys
           dist = os.environ["DIST_DIR"]
@@ -616,12 +637,21 @@ jobs:
                               errors.append(f"{target} ({arch}): 参照先に{arch}が無い {ref}")
                       elif ref.startswith(("/opt/homebrew/", "/Users/runner/")):
                           errors.append(f"{target} ({arch}): ビルド環境のパス参照が残っている {ref}")
-          for cache in ("gdk-pixbuf-2.0/2.10.0/loaders.cache",
-                        "gtk-3.0/3.0.0/immodules.cache"):
+          for cache in ("gdk-pixbuf-2.0/2.10.0/loaders.cache",):
               cache_path = os.path.join(lib, cache)
               if not os.path.isfile(cache_path):
+                  errors.append(f"{cache}: キャッシュが無い")
                   continue
               text = open(cache_path, errors="ignore").read()
+              # ビルド環境の絶対パスが残っていると配布先で
+              # モジュールを読めない。引用符内の絶対パスは全部落とす。
+              # ただしloaders.cacheのマジックパターン"/* XPM */"や
+              # "/*"はパスではないので除く (空白なし・スラッシュ
+              # 2個以上・/*始まりでないものだけをパスとみなす)
+              for absolute in re.findall(r'\"(/[^\"\s]+/[^\"\s]*)\"', text):
+                  if absolute.startswith("/*"):
+                      continue
+                  errors.append(f"{cache}: 絶対パスが残っている {absolute}")
               for rel in re.findall(r"@EXE_DIR@/lib/([^\"]+\.(?:so|dylib))", text):
                   dest = os.path.join(lib, rel)
                   if not os.path.isfile(dest):
@@ -645,7 +675,7 @@ jobs:
           # gschemas.compiledを探して使う。どちらも無ければ警告のみ
           # (GTK既定スキーマ無しでも起動はするが、設定が効かない)
           schema_found=0
-          for formula in glib gtk+3; do
+          for formula in glib gtk4; do
             formula_prefix="$(brew_arm --prefix "$formula" 2>/dev/null || true)"
             [ -n "$formula_prefix" ] || continue
             while IFS= read -r xml; do
@@ -672,11 +702,8 @@ jobs:
             "dist/${dist}/share/icons/"
           cp -RL "$(brew_arm --prefix hicolor-icon-theme)/share/icons/hicolor" \
             "dist/${dist}/share/icons/"
-          if [ -d "$(brew_arm --prefix gtk+3)/share/themes" ]; then
-            cp -RL "$(brew_arm --prefix gtk+3)/share/themes" "dist/${dist}/share/"
-          fi
           mkdir -p "dist/${dist}/share/locale/ja/LC_MESSAGES"
-          for formula in glib gtk+3 gdk-pixbuf; do
+          for formula in glib gtk4 gdk-pixbuf; do
             locale_dir="$(brew_arm --prefix "$formula")/share/locale/ja/LC_MESSAGES"
             if [ -d "$locale_dir" ]; then
               cp "$locale_dir"/*.mo "dist/${dist}/share/locale/ja/LC_MESSAGES/" || true
@@ -685,6 +712,12 @@ jobs:
           mkdir -p "dist/${dist}/share/ssl/certs"
           cp -L "${arm_prefix}/etc/ca-certificates/cert.pem" \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+          # UDEV Gothic(Regular/Bold)を同梱する。shareごと
+          # Contents/Resourcesへ移り、起動時にCoreTextへ
+          # プロセス内登録される
+          mkdir -p "dist/${dist}/share/fonts"
+          cp asset/font/UDEVGothic-Regular.ttf asset/font/UDEVGothic-Bold.ttf \
+            asset/font/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
 
           # ---- .appに組み立ててdmgにする ----
           # 本体はContents/MacOS、lib/share/icon.pngはContents/Resources。
@@ -779,8 +812,9 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release/rumichat.exe "dist/${dist}/"
           cp icon.png README.md LICENSE "dist/${dist}/"
 
-          # GTK実行時データ(スキーマ・pixbufローダー・IMモジュール・
-          # GIOモジュール・アイコン・テーマ・ロケール・CA証明書)
+          # GTK実行時データ(スキーマ・pixbufローダー・
+          # GIOモジュール・アイコン・ロケール・CA証明書)。
+          # プラットフォームIMはGTK4ではlibgtk本体組み込み
           mkdir -p "dist/${dist}/share/glib-2.0/schemas"
           if [ -f "${prefix}/share/glib-2.0/schemas/gschemas.compiled" ]; then
             cp "${prefix}/share/glib-2.0/schemas/gschemas.compiled" \
@@ -792,29 +826,41 @@ jobs:
               "dist/${dist}/share/glib-2.0/schemas"
           fi
           cp -rL "${prefix}/lib/gdk-pixbuf-2.0" "dist/${dist}/lib/"
-          cp -rL "${prefix}/lib/gtk-3.0" "dist/${dist}/lib/"
-          cp -rL "${prefix}/lib/gio" "dist/${dist}/lib/"
+          # MSYS2のgtk4にはlib/gtk-4.0自体が無いため存在チェック付き
+          if [ -d "${prefix}/lib/gtk-4.0" ]; then
+            cp -rL "${prefix}/lib/gtk-4.0" "dist/${dist}/lib/"
+          fi
+          if [ -d "${prefix}/lib/gio" ]; then
+            cp -rL "${prefix}/lib/gio" "dist/${dist}/lib/"
+          fi
           # キャッシュ内の絶対パスは起動時に@EXE_DIR@へ置き換える
           find "dist/${dist}/lib" -name '*.cache' \
             -exec sed -i "s|${prefix}/lib|@EXE_DIR@/lib|g" {} +
           mkdir -p "dist/${dist}/share/icons"
           cp -rL "${prefix}/share/icons/Adwaita" "dist/${dist}/share/icons/"
           cp -rL "${prefix}/share/icons/hicolor" "dist/${dist}/share/icons/"
-          if [ -d "${prefix}/share/themes" ]; then
-            cp -rL "${prefix}/share/themes" "dist/${dist}/share/"
-          fi
           mkdir -p "dist/${dist}/share/locale/ja/LC_MESSAGES"
           if [ -d "${prefix}/share/locale/ja/LC_MESSAGES" ]; then
             cp "${prefix}/share/locale/ja/LC_MESSAGES"/*.mo \
               "dist/${dist}/share/locale/ja/LC_MESSAGES/" || true
           fi
-          mkdir -p "dist/${dist}/etc/gtk-3.0"
-          if [ -f "${prefix}/etc/gtk-3.0/settings.ini" ]; then
-            cp "${prefix}/etc/gtk-3.0/settings.ini" "dist/${dist}/etc/gtk-3.0/"
+          mkdir -p "dist/${dist}/etc/gtk-4.0"
+          if [ -f "${prefix}/etc/gtk-4.0/settings.ini" ]; then
+            cp "${prefix}/etc/gtk-4.0/settings.ini" "dist/${dist}/etc/gtk-4.0/"
           fi
           mkdir -p "dist/${dist}/share/ssl/certs"
           cp "${prefix}/etc/ssl/certs/ca-bundle.crt" \
             "dist/${dist}/share/ssl/certs/ca-certificates.crt"
+          # UDEV Gothic(Regular/Bold)を同梱する。起動時に
+          # GDIへの私的登録とfontconfigへの向き先指示をする。
+          # fontconfig本体の設定も同梱し、生成設定からincludeする
+          mkdir -p "dist/${dist}/share/fonts"
+          cp asset/font/UDEVGothic-Regular.ttf asset/font/UDEVGothic-Bold.ttf \
+            asset/font/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
+          if [ -d "${prefix}/etc/fonts" ]; then
+            mkdir -p "dist/${dist}/etc"
+            cp -rL "${prefix}/etc/fonts" "dist/${dist}/etc/"
+          fi
 
           # 依存DLLを再帰的に集める(/ucrt64/bin配下のものだけ)。
           # exe直下だけでなく、dlopenされるモジュールDLL(lib配下)の
