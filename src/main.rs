@@ -375,6 +375,8 @@ struct App {
 	config: Config,
 	db: std::sync::Arc<db::Db>,
 	settings: Settings,
+	font_family: String,
+	font_css: gtk::CssProvider,
 	auth: Auth,
 	window: gtk::Window,
 	group_bar: gtk::Box,
@@ -5604,6 +5606,53 @@ fn show_join_request_dialog(app: &SharedApp, group_id: i64, root: &Value) {
 //---------- 設定ウィンドウ ----------
 //設定を反映して保存する。保存に失敗したら統一エラー表示で知らせる
 //(その場の反映自体は済んでいる)
+//フォント選択肢。(表示名, font-family値)。
+//一番上に同梱のUDEV(全角スペース可視化版と通常版)を置く
+fn font_choice_list(app: &App) -> Vec<(String, String)> {
+	let mut choice_list = vec![
+		(
+			"UDEV Gothic（全角スペース可視化）".to_string(),
+			"UDEV Gothic".to_string(),
+		),
+		("UDEV Gothic".to_string(), "UDEV Gothic HS".to_string()),
+	];
+	if let Some(font_map) = app.window.pango_context().font_map() {
+		let mut family_list: Vec<String> = font_map
+			.list_families()
+			.iter()
+			.map(|family| family.name().to_string())
+			.filter(|name| name != "UDEV Gothic" && name != "UDEV Gothic HS")
+			.collect();
+		family_list.sort();
+		family_list.dedup();
+		for family in family_list {
+			choice_list.push((family.clone(), family));
+		}
+	}
+	choice_list
+}
+
+fn apply_font(app: &SharedApp, font_family: &str) {
+	let (css_provider, db) = {
+		let mut borrowed = app.borrow_mut();
+		borrowed.font_family = font_family.to_string();
+		(borrowed.font_css.clone(), borrowed.db.clone())
+	};
+	let escaped = font_family.replace('\\', "\\\\").replace('"', "\\\"");
+	css_provider.load_from_data(&format!(
+		"* {{ font-family: \"{}\", monospace; }}",
+		escaped
+	));
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
+			&css_provider,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+		);
+	}
+	let _ = db.setting_set("font_family", font_family);
+}
+
 fn apply_settings(app: &SharedApp, settings: Settings) {
 	let db = {
 		let mut borrowed = app.borrow_mut();
@@ -5673,6 +5722,40 @@ fn show_settings(app: &SharedApp) {
 	chat_page.attach(&settings_row_label("改行"), 0, 1, 1, 1);
 	chat_page.attach(&newline_dropdown, 1, 1, 1, 1);
 	notebook.append_page(&chat_page, Some(&gtk::Label::new(Some("チャット"))));
+
+	//外観:フォント選択
+	let appearance_page = settings_page_grid();
+	let font_choice_list = font_choice_list(&app.borrow());
+	let font_label_list: Vec<&str> = font_choice_list
+		.iter()
+		.map(|(label, _)| label.as_str())
+		.collect();
+	let font_dropdown = gtk::DropDown::from_strings(&font_label_list);
+	font_dropdown.set_hexpand(true);
+	{
+		let current = app.borrow().font_family.clone();
+		let index = font_choice_list
+			.iter()
+			.position(|(_, value)| *value == current)
+			.unwrap_or(0);
+		font_dropdown.set_selected(index as u32);
+	}
+	appearance_page.attach(&settings_row_label("フォント"), 0, 0, 1, 1);
+	appearance_page.attach(&font_dropdown, 1, 0, 1, 1);
+	notebook.append_page(
+		&appearance_page,
+		Some(&gtk::Label::new(Some("外観"))),
+	);
+	{
+		let app = app.clone();
+		font_dropdown.connect_selected_notify(move |dropdown| {
+			if let Some((_, value)) =
+				font_choice_list.get(dropdown.selected() as usize)
+			{
+				apply_font(&app, value);
+			}
+		});
+	}
 
 	//競合解消でもう片方のプルダウンを動かすとき、変更通知が
 	//再入しないようにするためのガード
@@ -6237,7 +6320,7 @@ fn build_ui_and_run(
 	//CSS
 	let css = gtk::CssProvider::new();
 	css.load_from_data(
-		"* { font-family: \"UDEV Gothic\", monospace; }\n\
+		"\
 		#group-icon { border-radius: 999px; border: 2px solid transparent; background: #ADD8E6; color: #000; font-weight: bold; }\n\
 		#group-icon-selected { border-radius: 999px; border: 2px solid #333; background: #ADD8E6; color: #000; font-weight: bold; }\n\
 		#group-bar { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
@@ -6472,6 +6555,10 @@ fn build_ui_and_run(
 	let app: SharedApp = Rc::new(RefCell::new(App {
 		db: db.clone(),
 		settings: Settings::load(&db, &config.config_dir),
+		font_family: db
+			.setting_get("font_family")
+			.unwrap_or_else(|| "UDEV Gothic".to_string()),
+		font_css: gtk::CssProvider::new(),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
@@ -6813,6 +6900,10 @@ fn build_ui_and_run(
 	}
 	refresh_dm_list(&app);
 	refresh_group_list(&app);
+	{
+		let font_family = app.borrow().font_family.clone();
+		apply_font(&app, &font_family);
+	}
 	window.present();
 	app.borrow().rebuild_member_icons();
 	app.borrow().rebuild_left_list();
