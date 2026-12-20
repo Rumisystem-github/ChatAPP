@@ -184,7 +184,26 @@ mod imp {
 		type ParentType = gtk::Box;
 	}
 
-	impl ObjectImpl for Plate {}
+	impl ObjectImpl for Plate {
+		fn constructed(&self) {
+			self.parent_constructed();
+			//窓の縦リサイズでは自分の割り当てが変わらず再描画されないため、
+			//ルートのサイズ変更で明示的に描き直す(ぼかしの残存防止)
+			let widget = self.obj().clone();
+			let last_size = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+			widget.add_tick_callback(move |widget, _| {
+				if let Some(root) = widget.root() {
+					let root_widget: &gtk::Widget = root.upcast_ref();
+					let size = (root_widget.width(), root_widget.height());
+					if last_size.get() != size {
+						last_size.set(size);
+						widget.queue_draw();
+					}
+				}
+				glib::ControlFlow::Continue
+			});
+		}
+	}
 	impl WidgetImpl for Plate {
 		fn snapshot(&self, snapshot: &gtk::Snapshot) {
 			let widget = self.obj();
