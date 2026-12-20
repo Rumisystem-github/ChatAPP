@@ -5664,10 +5664,19 @@ fn main() {
 		);
 		return;
 	}
+	//アプリ内SQLiteは設定ディレクトリに置く
+	//(Linux ~/.config/rumichat、macOS Library/Application Support/rumichat、
+	//Windows %APPDATA%\rumichat)
+	let db = std::sync::Arc::new(
+		db::Db::open(&config.config_dir.join("rumichat.db"))
+			.or_else(|| db::Db::open(std::path::Path::new(":memory:")))
+			.expect("SQLiteを開けない"),
+	);
 	//TPM無し警告(初回のみ)
-	if net::tpm_device().is_none() {
-		let marker = config.config_dir.join("NO_TPM");
-		if marker.exists() == false {
+	if net::tpm_device().is_none()
+		&& db.setting_get("no_tpm_warned").is_none()
+		&& config.config_dir.join("NO_TPM").exists() == false
+	{
 			let dialog = gtk::MessageDialog::new(
 				None::<&gtk::Window>,
 				gtk::DialogFlags::MODAL,
@@ -5677,11 +5686,11 @@ fn main() {
 			);
 			run_dialog(&dialog);
 			dialog.destroy();
-			let _ = std::fs::write(&marker, b"");
-		}
+		db.setting_set("no_tpm_warned", "1");
 	}
-	let token_path = config.config_dir.join("TOKEN");
-	if token_path.exists() == false {
+	if db.token_get().is_none()
+		&& config.config_dir.join("TOKEN").exists() == false
+	{
 		//RuAuth
 		let wait_window = gtk::Window::new();
 		wait_window.set_title(Some("認証"));
@@ -5692,11 +5701,11 @@ fn main() {
 		pump_main_context();
 		match net::ruauth(&config) {
 			Ok((seed, fingerprint)) => {
-				if net::token_save(&config, &seed) == false {
+				if net::token_save(&db, &config, &seed) == false {
 					startup_dialog("TOKENの保存に失敗しました", None);
 					return;
 				}
-				let _ = std::fs::write(config.config_dir.join("FINGERPRINT"), &fingerprint);
+				db.setting_set("fingerprint", &fingerprint);
 				restart_self();
 			}
 			Err(detail) => {
@@ -5711,13 +5720,14 @@ fn main() {
 			}
 		}
 	}
-	let seed = match net::token_load(&config) {
+	let seed = match net::token_load(&db, &config) {
 		Some(seed) => seed,
 		None => {
 			if startup_dialog(
 				"エラーが発生しました。\n▼詳細\nTOKENを読み込めませんでした",
 				Some("再認証する"),
 			) {
+				db.token_delete();
 				let _ = std::fs::remove_file(config.config_dir.join("TOKEN"));
 				let _ = std::fs::remove_file(config.config_dir.join("FINGERPRINT"));
 				restart_self();
@@ -5725,11 +5735,22 @@ fn main() {
 			return;
 		}
 	};
-	let fingerprint = match std::fs::read_to_string(config.config_dir.join("FINGERPRINT")) {
-		Ok(text) if text.trim().is_empty() == false => text.trim().to_string(),
+	let fingerprint = match db.setting_get("fingerprint") {
+		Some(text) if text.trim().is_empty() == false => text.trim().to_string(),
 		_ => {
-			eprintln!("FINGERPRINTがありません");
-			return;
+			//旧FINGERPRINTファイルからは移行して消す
+			match std::fs::read_to_string(config.config_dir.join("FINGERPRINT")) {
+				Ok(text) if text.trim().is_empty() == false => {
+					let text = text.trim().to_string();
+					db.setting_set("fingerprint", &text);
+					let _ = std::fs::remove_file(config.config_dir.join("FINGERPRINT"));
+					text
+				}
+				_ => {
+					eprintln!("FINGERPRINTがありません");
+					return;
+				}
+			}
 		}
 	};
 	let auth = Auth { seed, fingerprint };
@@ -5779,11 +5800,12 @@ fn main() {
 	};
 	wait_window.destroy();
 
-	build_ui_and_run(config, auth, self_user_id, self_display_name, first_stream);
+	build_ui_and_run(config, db, auth, self_user_id, self_display_name, first_stream);
 }
 
 fn build_ui_and_run(
 	config: Config,
+	db: std::sync::Arc<db::Db>,
 	auth: Auth,
 	self_user_id: i64,
 	self_display_name: String,
@@ -6013,14 +6035,6 @@ fn build_ui_and_run(
 	let (job_sender, job_receiver) = channel::<Job>();
 	let (stream_sender, stream_receiver) = channel::<StreamMessage>();
 
-	//アプリ内SQLiteは設定ディレクトリに置く
-	//(Linux ~/.config/rumichat、macOS Library/Application Support/rumichat、
-	//Windows %APPDATA%\rumichat)
-	let db = std::sync::Arc::new(
-		db::Db::open(&config.config_dir.join("rumichat.db"))
-			.or_else(|| db::Db::open(std::path::Path::new(":memory:")))
-			.expect("SQLiteを開けない"),
-	);
 	db.log("info", "起動");
 	let app: SharedApp = Rc::new(RefCell::new(App {
 		db: db.clone(),

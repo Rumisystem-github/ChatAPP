@@ -358,18 +358,28 @@ fn tpm_unseal(config: &Config, data: &[u8]) -> Option<[u8; 32]> {
 	result
 }
 
-pub fn token_save(config: &Config, seed: &[u8; 32]) -> bool {
+pub fn token_save(db: &crate::db::Db, config: &Config, seed: &[u8; 32]) -> bool {
 	if tpm_device().is_some() {
 		if let Some(sealed) = tpm_seal(config, seed) {
-			return write_private(&config.config_dir.join("TOKEN"), &sealed);
+			return db.token_set(&sealed);
 		}
 		eprintln!("TPM封印に失敗したので平文で保存します");
 	}
-	write_private(&config.config_dir.join("TOKEN"), seed)
+	db.token_set(seed)
 }
 
-pub fn token_load(config: &Config) -> Option<[u8; 32]> {
-	let data = std::fs::read(config.config_dir.join("TOKEN")).ok()?;
+pub fn token_load(db: &crate::db::Db, config: &Config) -> Option<[u8; 32]> {
+	//旧TOKENファイルからは移行して消す
+	let data = match db.token_get() {
+		Some(data) => data,
+		None => {
+			let data = std::fs::read(config.config_dir.join("TOKEN")).ok()?;
+			if db.token_set(&data) {
+				let _ = std::fs::remove_file(config.config_dir.join("TOKEN"));
+			}
+			data
+		}
+	};
 	if data.starts_with(b"TPM1") {
 		return tpm_unseal(config, &data);
 	}
