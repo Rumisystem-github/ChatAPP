@@ -378,6 +378,8 @@ struct App {
 	settings: Settings,
 	font_family: String,
 	font_css: gtk::CssProvider,
+	theme_name: String,
+	theme_css: gtk::CssProvider,
 	auth: Auth,
 	window: gtk::Window,
 	group_bar: gtk::Box,
@@ -5636,6 +5638,83 @@ fn font_choice_list(app: &App) -> Vec<(String, String)> {
 	choice_list
 }
 
+//テーマ選択肢。(表示名, 値)。値は"AuroraGlass"か"system"かgtk.cssのパス。
+//Linuxのテーマフォルダ(~/.themes等)からgtk-4.0/gtk.cssを持つものを拾う
+fn theme_choice_list() -> Vec<(String, String)> {
+	let mut choice_list = vec![
+		("AuroraGlass".to_string(), "AuroraGlass".to_string()),
+		("システム".to_string(), "system".to_string()),
+	];
+	let mut dir_list: Vec<std::path::PathBuf> = Vec::new();
+	if let Some(home) = std::env::var_os("HOME") {
+		dir_list.push(std::path::PathBuf::from(&home).join(".themes"));
+		dir_list.push(
+			std::path::PathBuf::from(&home)
+				.join(".local")
+				.join("share")
+				.join("themes"),
+		);
+	}
+	if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+		for dir in std::env::split_paths(&data_dirs) {
+			dir_list.push(dir.join("themes"));
+		}
+	}
+	dir_list.push(std::path::PathBuf::from("/usr/share/themes"));
+	let mut theme_list: Vec<(String, String)> = Vec::new();
+	for dir in dir_list {
+		if let Ok(entry_list) = std::fs::read_dir(&dir) {
+			for entry in entry_list.flatten() {
+				let css_path = entry.path().join("gtk-4.0").join("gtk.css");
+				if css_path.is_file() {
+					if let Some(name) = entry.file_name().to_str() {
+						theme_list.push((
+							name.to_string(),
+							css_path.display().to_string(),
+						));
+					}
+				}
+			}
+		}
+	}
+	theme_list.sort();
+	theme_list.dedup_by(|a, b| a.0 == b.0);
+	choice_list.extend(theme_list);
+	choice_list
+}
+
+fn apply_theme(app: &SharedApp, theme_name: &str) {
+	let (css_provider, db) = {
+		let mut borrowed = app.borrow_mut();
+		borrowed.theme_name = theme_name.to_string();
+		(borrowed.theme_css.clone(), borrowed.db.clone())
+	};
+	match theme_name {
+		"AuroraGlass" => {
+			css_provider.load_from_data(include_str!("aurora_glass.css"));
+			plate::set_enabled(true);
+		}
+		"system" => {
+			css_provider.load_from_data("");
+			plate::set_enabled(false);
+		}
+		path => {
+			css_provider.load_from_path(path);
+			plate::set_enabled(false);
+		}
+	}
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
+			&css_provider,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+		);
+	}
+	let _ = db.setting_set("theme", theme_name);
+	//PLATEの描き直し
+	app.borrow().window.queue_draw();
+}
+
 fn apply_font(app: &SharedApp, font_family: &str) {
 	let (css_provider, db) = {
 		let mut borrowed = app.borrow_mut();
@@ -5746,6 +5825,33 @@ fn show_settings(app: &SharedApp) {
 	}
 	appearance_page.attach(&settings_row_label("フォント"), 0, 0, 1, 1);
 	appearance_page.attach(&font_dropdown, 1, 0, 1, 1);
+	let theme_choice_list = theme_choice_list();
+	let theme_label_list: Vec<&str> = theme_choice_list
+		.iter()
+		.map(|(label, _)| label.as_str())
+		.collect();
+	let theme_dropdown = gtk::DropDown::from_strings(&theme_label_list);
+	theme_dropdown.set_hexpand(true);
+	{
+		let current = app.borrow().theme_name.clone();
+		let index = theme_choice_list
+			.iter()
+			.position(|(_, value)| *value == current)
+			.unwrap_or(0);
+		theme_dropdown.set_selected(index as u32);
+	}
+	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
+	appearance_page.attach(&theme_dropdown, 1, 1, 1, 1);
+	{
+		let app = app.clone();
+		theme_dropdown.connect_selected_notify(move |dropdown| {
+			if let Some((_, value)) =
+				theme_choice_list.get(dropdown.selected() as usize)
+			{
+				apply_theme(&app, value);
+			}
+		});
+	}
 	notebook.append_page(
 		&appearance_page,
 		Some(&gtk::Label::new(Some("外観"))),
@@ -6323,9 +6429,8 @@ fn build_ui_and_run(
 	self_display_name: String,
 	first_stream: net::StreamKind,
 ) {
-	//CSS(AuroraGlassテーマ)
+	//CSSはテーマ適用時に読み込む
 	let css = gtk::CssProvider::new();
-	css.load_from_data(include_str!("aurora_glass.css"));
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
 			&display,
@@ -6563,6 +6668,10 @@ fn build_ui_and_run(
 			.setting_get("font_family")
 			.unwrap_or_else(|| "UDEV Gothic".to_string()),
 		font_css: gtk::CssProvider::new(),
+		theme_name: db
+			.setting_get("theme")
+			.unwrap_or_else(|| "AuroraGlass".to_string()),
+		theme_css: gtk::CssProvider::new(),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
@@ -6907,6 +7016,8 @@ fn build_ui_and_run(
 	{
 		let font_family = app.borrow().font_family.clone();
 		apply_font(&app, &font_family);
+		let theme_name = app.borrow().theme_name.clone();
+		apply_theme(&app, &theme_name);
 	}
 	window.present();
 	app.borrow().rebuild_member_icons();

@@ -15,6 +15,12 @@ thread_local! {
 	static BLURRED: RefCell<Option<(i32, i32, u64, gdk::Texture)>> =
 		const { RefCell::new(None) };
 	static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+	//AuroraGlassテーマのときだけぼかしを描く
+	static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub fn set_enabled(enabled: bool) {
+	ENABLED.with(|flag| flag.set(enabled));
 }
 
 //背景画像を設定する(将来の設定画面用)。Noneで既定のオーロラグラデーション
@@ -235,6 +241,10 @@ mod imp {
 			let width = widget.width() as f32;
 			let height = widget.height() as f32;
 			if width <= 0.0 || height <= 0.0 {
+				self.parent_snapshot(snapshot);
+				return;
+			}
+			if ENABLED.with(|flag| flag.get()) == false {
 				self.parent_snapshot(snapshot);
 				return;
 			}
