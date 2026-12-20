@@ -449,6 +449,10 @@ struct App {
 	//世代は、古い復元ループが新しいアンカーを消さないための目印
 	pending_scroll_anchor: Rc<RefCell<Option<(gtk::ListBoxRow, f64, u64)>>>,
 	scroll_anchor_generation: u64,
+	//部屋を開いた直後、遡っていた位置へ戻る途中か(部屋ID, メッセージID, ずれ)
+	restore_scroll: Option<(i64, i64, f64)>,
+	//スクロール位置の保存を間引くための前回保存時刻
+	scroll_save_last: std::time::Instant,
 	//一番下に張り付いているか。新規メッセージで自動スクロールする条件で、
 	//画像読み込み等でアイテムの高さが変わっても下端を保つために使う
 	stick_to_bottom: Rc<Cell<bool>>,
@@ -2836,6 +2840,14 @@ fn capture_scroll_anchor(app: &SharedApp) -> u64 {
 	generation
 }
 
+fn set_scroll_anchor(app: &SharedApp, row: gtk::ListBoxRow, offset: f64) -> u64 {
+	let mut borrowed = app.borrow_mut();
+	borrowed.scroll_anchor_generation += 1;
+	let generation = borrowed.scroll_anchor_generation;
+	*borrowed.pending_scroll_anchor.borrow_mut() = Some((row, offset, generation));
+	generation
+}
+
 //高さが確定するまで数フレーム、アンカー行が捕捉時と同じ画面位置へ来るよう
 //スクロール位置を合わせ直す。新しいアンカーが捕捉されていたら何もしない
 fn schedule_scroll_anchor_restore(app: &SharedApp, generation: u64) {
@@ -3206,6 +3218,17 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 		borrowed.right_stack.set_visible_child_name("chat");
 		borrowed.rebuild_left_list();
 		borrowed.rebuild_member_icons();
+	}
+	//遡っていた位置が記録されていれば、そこへ戻る準備をする
+	{
+		let mut borrowed = app.borrow_mut();
+		borrowed.restore_scroll = borrowed
+			.db
+			.history_scroll_get(room_id)
+			.map(|(message_id, offset)| (room_id, message_id, offset as f64));
+		if borrowed.restore_scroll.is_some() {
+			borrowed.stick_to_bottom.set(false);
+		}
 	}
 	//最後に開いていた部屋/DMを記録する
 	{
@@ -4970,7 +4993,42 @@ fn handle_job(app: &SharedApp, job: Job) {
 						borrowed.inserting_older = false;
 						borrowed.loading_initial = false;
 					}
-					if initial {
+					//遡っていた位置へ戻る途中なら、アンカーのメッセージが
+					//表示範囲に入るまで過去を読み続け、入ったらそこへ合わせる
+					let restore = app.borrow().restore_scroll;
+					if let Some((restore_room_id, message_id, offset)) = restore {
+						if restore_room_id == room_id {
+							let anchor_row = app
+								.borrow()
+								.rows
+								.iter()
+								.find(|row| row.message_id == message_id)
+								.map(|row| row.row.clone());
+							match anchor_row {
+								Some(row) => {
+									app.borrow_mut().restore_scroll = None;
+									let generation = set_scroll_anchor(app, row, offset);
+									schedule_scroll_anchor_restore(app, generation);
+								}
+								None => {
+									if app.borrow().no_older {
+										//アンカーがもう無い。記録を消して一番下へ
+										app.borrow_mut().restore_scroll = None;
+										app.borrow().db.history_scroll_delete(room_id);
+										scroll_to_bottom(app);
+									} else {
+										load_history(app, false);
+									}
+								}
+							}
+							if initial {
+								flush_pending_event_list(app);
+							}
+						} else if initial {
+							scroll_to_bottom(app);
+							flush_pending_event_list(app);
+						}
+					} else if initial {
 						scroll_to_bottom(app);
 						flush_pending_event_list(app);
 					} else if inserted_count > 0 {
@@ -6303,6 +6361,8 @@ fn build_ui_and_run(
 		left_rebuilding: Rc::new(Cell::new(false)),
 		pending_scroll_anchor: Rc::new(RefCell::new(None)),
 		scroll_anchor_generation: 0,
+		restore_scroll: None,
+		scroll_save_last: std::time::Instant::now(),
 		stick_to_bottom: Rc::new(Cell::new(true)),
 		inserting_older: false,
 		modal_depth: Rc::new(Cell::new(0)),
@@ -6434,6 +6494,44 @@ fn build_ui_and_run(
 				adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0;
 			stick_to_bottom.set(near_bottom);
 			button.set_visible(near_bottom == false);
+			//どこまで遡っているかを記録する(500ms間引き)。
+			//一番下へ戻ったら記録を消す。復元途中は記録しない
+			{
+				let mut borrowed = app_scroll.borrow_mut();
+				if borrowed.restore_scroll.is_none()
+					&& borrowed.scroll_save_last.elapsed()
+						>= std::time::Duration::from_millis(500)
+				{
+					if let Some(room_id) = borrowed.current_room_id {
+						borrowed.scroll_save_last = std::time::Instant::now();
+						if near_bottom {
+							borrowed.db.history_scroll_delete(room_id);
+						} else {
+							let value = adjustment.value();
+							let msg_list = borrowed.msg_list.clone();
+							let anchor = borrowed.rows.iter().find_map(|row| {
+								if row.dummy_token != 0 {
+									return None;
+								}
+								let (_, y) = row
+									.row
+									.translate_coordinates(&msg_list, 0.0, 0.0)?;
+								let height = row.row.height() as f64;
+								if y + height > value {
+									Some((row.message_id, (y - value) as i64))
+								} else {
+									None
+								}
+							});
+							if let Some((message_id, offset)) = anchor {
+								borrowed
+									.db
+									.history_scroll_set(room_id, message_id, offset);
+							}
+						}
+					}
+				}
+			}
 			//一番上まで来てからではなく、1画面分手前で先読みする
 			if adjustment.value() < adjustment.page_size() {
 				let should_load = {
