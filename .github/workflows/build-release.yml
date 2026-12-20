@@ -909,10 +909,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-legacy
+          - name: macos-legacy-arm64
             os: macos-latest
-          - name: windows-legacy
+          - name: macos-legacy-x86_64
+            os: macos-13
+          - name: windows-legacy-x86_64
             os: windows-latest
+            msystem: UCRT64
+            pkg_prefix: mingw-w64-ucrt-x86_64
+          - name: windows-legacy-x86
+            os: windows-latest
+            msystem: MINGW32
+            pkg_prefix: mingw-w64-i686
     steps:
       - name: ソースを取得 (API tarball)
         shell: bash
@@ -930,12 +938,12 @@ jobs:
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: ${{ matrix.msystem }}
           install: >-
-            mingw-w64-ucrt-x86_64-gtk2
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-make
+            ${{ matrix.pkg_prefix }}-gtk2
+            ${{ matrix.pkg_prefix }}-pkgconf
+            ${{ matrix.pkg_prefix }}-gcc
+            ${{ matrix.pkg_prefix }}-make
       - name: Rust (macOS)
         if: runner.os == 'macOS'
         shell: bash
