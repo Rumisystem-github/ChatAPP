@@ -6682,13 +6682,14 @@ fn main() {
 	let (splash, splash_progress) = splash_window();
 	splash.present();
 	splash_progress.set(0, 0.0, 0.0, "SQL読み込み");
-	//スプラッシュが出た直後は2秒ほど待つ
+	//スプラッシュが出た直後は2秒ほど待つ(wait中は進捗バーを出さない)
 	{
 		let deadline = std::time::Instant::now() + Duration::from_secs(2);
 		while std::time::Instant::now() < deadline {
 			glib::MainContext::default().iteration(true);
 		}
 	}
+	splash_progress.progress_box.set_visible(true);
 	if let Some(error) = config_dir_error {
 		startup_dialog(
 			&format!(
@@ -6867,6 +6868,7 @@ fn main() {
 //瑠海式進捗バー:フェーズ(ブロック、現在は点滅・完了は常時点灯)、
 //タスク(終わったタスク/全タスク)、プログレス(今のタスクの進捗)
 struct SplashProgress {
+	progress_box: gtk::Box,
 	phase_block_list: Vec<gtk::Box>,
 	task_bar: gtk::ProgressBar,
 	progress_bar: gtk::ProgressBar,
@@ -6998,7 +7000,9 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 	progress_box.append(&progress_bar);
 	overlay.add_overlay(&progress_box);
 	window.set_child(Some(&overlay));
+	progress_box.set_visible(false);
 	let progress = std::rc::Rc::new(SplashProgress {
+		progress_box,
 		phase_block_list,
 		task_bar,
 		progress_bar,
