@@ -909,10 +909,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-legacy
-            os: macos-latest
-          - name: windows-legacy
+          # armのMacはmacOS 11以降で通常ビルドで足りるためlegacyはx86_64のみ
+          - name: macos-legacy-x86_64
+            # macos-13は廃止済みでジョブが始まらない
+            os: macos-15-intel
+          - name: windows-legacy-x86_64
             os: windows-latest
+            msystem: UCRT64
+            pkg_prefix: mingw-w64-ucrt-x86_64
+          - name: windows-legacy-x86
+            os: windows-latest
+            msystem: MINGW32
+            pkg_prefix: mingw-w64-i686
     steps:
       - name: ソースを取得 (API tarball)
         shell: bash
@@ -922,20 +930,56 @@ jobs:
           set -euo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > source.tar.gz
           tar -xzf source.tar.gz --strip-components=1
-      - name: 依存を入れる (macOS / GTK2)
-        if: runner.os == 'macOS'
+      - name: 依存を入れる (macOS x86_64 / GTK2)
+        if: matrix.name == 'macos-legacy-x86_64'
         shell: bash
-        run: brew install gtk+ pkg-config
+        run: |
+          set -euo pipefail
+          # Intel用Homebrewはボトルが無く全ソースビルドで遅すぎるため、
+          # 通常ビルドのx86_64依存と同じくconda-forgeのosx-64で用意する
+          mkdir -p "$HOME/micromamba/bin"
+          curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest \
+            | tar -xvj -C "$HOME/micromamba" bin/micromamba
+          export MAMBA_ROOT_PREFIX="$HOME/micromamba"
+          # 開発用ファイルが別パッケージに分かれているものは明示する。
+          # libpango-devel(pango.pc)・zlib/expat(.pc)・
+          # glib(glibconfig.h)・libintl-devel(libintl.dylibリンク名)
+          CONDA_SUBDIR=osx-64 "$HOME/micromamba/bin/micromamba" create -y \
+            -p "$PWD/.conda-legacy-x86_64" -c conda-forge --platform osx-64 \
+            gtk2 pkg-config libpango-devel zlib expat glib libintl-devel
+          # glib系は版付きdylibしか入らないのでリンク名を張る
+          for lib in glib gio gobject gmodule gthread; do
+            ln -sf "lib${lib}-2.0.0.dylib" \
+              ".conda-legacy-x86_64/lib/lib${lib}-2.0.dylib"
+          done
+          ls .conda-legacy-x86_64/lib/libgtk-quartz-2.0.dylib \
+            .conda-legacy-x86_64/lib/libintl.dylib \
+            .conda-legacy-x86_64/lib/glib-2.0/include/glibconfig.h
       - name: MSYS2 (Windows / GTK2)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: ${{ matrix.msystem }}
           install: >-
-            mingw-w64-ucrt-x86_64-gtk2
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-make
+            ${{ matrix.pkg_prefix }}-pkgconf
+            ${{ matrix.pkg_prefix }}-gcc
+            make
+            unzip
+      - name: GTK2を入れる (Windows x86_64)
+        if: matrix.name == 'windows-legacy-x86_64'
+        shell: msys2 {0}
+        run: pacman --noconfirm -S --needed mingw-w64-ucrt-x86_64-gtk2 mingw-w64-ucrt-x86_64-make
+      - name: GTK2バンドルを取得 (Windows x86)
+        if: matrix.name == 'windows-legacy-x86'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          curl -L -o gtk2.zip https://download.gnome.org/binaries/win32/gtk+/2.24/gtk+-bundle_2.24.10-20120208_win32.zip
+          mkdir -p gtk2-bundle
+          unzip -q gtk2.zip -d gtk2-bundle
+          # バンドルの.pcはprefixがビルド時の絶対パスのままなので、
+          # legacy/から見た相対パスへ書き換える
+          sed -i 's|^prefix=.*|prefix=../gtk2-bundle|' gtk2-bundle/lib/pkgconfig/*.pc
       - name: Rust (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -947,15 +991,22 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "10.13"
         run: |
           set -euo pipefail
+          conda_prefix="$PWD/.conda-legacy-x86_64"
           cd legacy
-          PKG_CONFIG_PATH="$(brew --prefix gtk+)/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/usr/local/lib/pkgconfig" make
+          PATH="${conda_prefix}/bin:$PATH" \
+            PKG_CONFIG_PATH="${conda_prefix}/lib/pkgconfig:${conda_prefix}/share/pkgconfig" \
+            make
       - name: ビルド (legacy / Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
           set -euo pipefail
           cd legacy
-          mingw32-make
+          if [ "${{ matrix.name }}" = "windows-legacy-x86" ]; then
+            PKG_CONFIG_PATH=../gtk2-bundle/lib/pkgconfig make CC=gcc
+          else
+            mingw32-make
+          fi
       - name: 成果物をアップロード (legacy)
         uses: actions/upload-artifact@v4
         with:
