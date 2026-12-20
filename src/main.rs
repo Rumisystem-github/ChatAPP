@@ -1856,6 +1856,7 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 	pack_start(&vbox, content, true, true, 0);
 	//ビュワーもPLATEに載せてテーマを適用する
 	let plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	plate.set_use_custom_background(false);
 	plate.set_margin_start(10);
 	plate.set_margin_end(10);
 	plate.set_margin_top(10);
@@ -5924,7 +5925,7 @@ fn apply_background(app: &SharedApp) {
 		}
 		_ => plate::set_background_image(None),
 	}
-	css_provider.load_from_data(&background_css_text(&db, "window"));
+	css_provider.load_from_data(&background_css_text(&db, "#main-window"));
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
 			&display,
@@ -6319,6 +6320,7 @@ fn show_settings(app: &SharedApp) {
 
 	//設定画面もPLATEに載せてテーマを適用する
 	let plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	plate.set_use_custom_background(false);
 	plate.set_margin_start(10);
 	plate.set_margin_end(10);
 	plate.set_margin_top(10);
@@ -6831,6 +6833,7 @@ fn build_ui_and_run(
 	}
 
 	let window = gtk::Window::new();
+	window.set_widget_name("main-window");
 	window.set_title(Some("チャットクライアント"));
 	window.set_default_size(1100, 700);
 	//GTK4にはウィンドウアイコンのAPIが無いため、アイコン名だけ伝える
