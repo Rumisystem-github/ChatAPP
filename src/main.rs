@@ -1960,15 +1960,29 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 									}
 								}
 							} else {
-								//添付画像もキャッシュし、次回はダウンロードしない
+								//添付画像もキャッシュし、次回はダウンロードしない。
+								//16MiBを超える画像・GIFもプレビューできるよう、
+								//上限なしのストリーミングでキャッシュへ落とす
 								match std::fs::read(&cache_path) {
 									Ok(data) if data.is_empty() == false => Some(data),
 									_ => {
-										let data = net::http_get_url(&url);
-										if let Some(data) = &data {
-											write_cache_file(&cache_path, data);
+										if let Some(dir) = cache_path.parent() {
+											let _ = std::fs::create_dir_all(dir);
 										}
-										data
+										let part_path = unique_temp_path(&cache_path);
+										let downloaded = net::http_download_url_to_file(
+											&url,
+											&part_path,
+											&|_, _| {},
+										);
+										if downloaded
+											&& std::fs::rename(&part_path, &cache_path).is_ok()
+										{
+											std::fs::read(&cache_path).ok()
+										} else {
+											let _ = std::fs::remove_file(&part_path);
+											None
+										}
 									}
 								}
 							};
