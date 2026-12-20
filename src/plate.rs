@@ -10,11 +10,6 @@ use std::cell::RefCell;
 thread_local! {
 	static BACKGROUND: RefCell<Option<gtk::gdk_pixbuf::Pixbuf>> =
 		const { RefCell::new(None) };
-	//ぼかし済み背景のキャッシュ。(窓幅, 窓高さ, 世代, テクスチャ)。
-	//リサイズ・表示・画像変更のときだけ再計算し、描画時は貼るだけにする
-	static BLURRED: RefCell<Option<(i32, i32, u64, gdk::Texture)>> =
-		const { RefCell::new(None) };
-	static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 	//AuroraGlassテーマのときだけぼかしを描く
 	static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
@@ -33,7 +28,6 @@ pub fn set_background_image(path: Option<&std::path::Path>) {
 	BACKGROUND.with(|background| {
 		*background.borrow_mut() = pixbuf;
 	});
-	GENERATION.with(|generation| generation.set(generation.get() + 1));
 }
 
 fn background_pixbuf() -> gtk::gdk_pixbuf::Pixbuf {
@@ -85,145 +79,34 @@ fn background_pixbuf() -> gtk::gdk_pixbuf::Pixbuf {
 	pixbuf
 }
 
-//窓サイズに合わせたぼかし済み背景テクスチャ。
-//背景を窓へcoverで合わせ、半分の解像度でガウス近似(ボックスぼかし3回)を
-//かけてキャッシュする。計算はサイズか画像が変わったときだけ
-fn blurred_background_texture(root_width: i32, root_height: i32) -> gdk::Texture {
-	let generation = GENERATION.with(|generation| generation.get());
-	if let Some(texture) = BLURRED.with(|blurred| {
-		blurred.borrow().as_ref().and_then(|(width, height, cached_generation, texture)| {
-			//リサイズ中は多少サイズがずれても前のぼかしを伸ばして貼る。
-			//毎フレーム再計算するとリサイズが重くなるため
-			if (*width - root_width).abs() <= 64
-				&& (*height - root_height).abs() <= 64
-				&& *cached_generation == generation
-			{
-				Some(texture.clone())
-			} else {
-				None
-			}
-		})
+//背景テクスチャ。ぼかし自体はGSKのblurノードでGPU側にやらせる
+fn background_texture() -> gdk::Texture {
+	thread_local! {
+		static TEXTURE: RefCell<Option<(usize, gdk::Texture)>> =
+			const { RefCell::new(None) };
+	}
+	let pixbuf = background_pixbuf();
+	//同じpixbufならテクスチャを使い回す(毎フレームのアップロード回避)
+	let key = pixbuf.as_ptr() as usize;
+	if let Some(texture) = TEXTURE.with(|cache| {
+		cache
+			.borrow()
+			.as_ref()
+			.and_then(|(cached_key, texture)| {
+				if *cached_key == key {
+					Some(texture.clone())
+				} else {
+					None
+				}
+			})
 	}) {
 		return texture;
 	}
-	let source = background_pixbuf();
-	//1/4の解像度で処理する(ぼかし半径も1/4にする)
-	let half_width = (root_width / 4).max(1);
-	let half_height = (root_height / 4).max(1);
-	let scale = (half_width as f64 / source.width() as f64)
-		.max(half_height as f64 / source.height() as f64);
-	let scaled_width = ((source.width() as f64 * scale) as i32).max(1);
-	let scaled_height = ((source.height() as f64 * scale) as i32).max(1);
-	let scaled = source
-		.scale_simple(
-			scaled_width,
-			scaled_height,
-			gtk::gdk_pixbuf::InterpType::Bilinear,
-		)
-		.unwrap_or(source);
-	let crop_x = ((scaled.width() - half_width) / 2).max(0);
-	let crop_y = ((scaled.height() - half_height) / 2).max(0);
-	let cropped = scaled.new_subpixbuf(
-		crop_x,
-		crop_y,
-		half_width.min(scaled.width()),
-		half_height.min(scaled.height()),
-	);
-	let blurred = box_blur(&cropped, 4);
-	let texture = gdk::Texture::for_pixbuf(&blurred);
-	BLURRED.with(|blurred_cache| {
-		*blurred_cache.borrow_mut() =
-			Some((root_width, root_height, generation, texture.clone()));
+	let texture = gdk::Texture::for_pixbuf(&pixbuf);
+	TEXTURE.with(|cache| {
+		*cache.borrow_mut() = Some((key, texture.clone()));
 	});
 	texture
-}
-
-//ボックスぼかしを3回かけるとガウスぼかしに近づく。
-//縮小して拡大するだけだと画質が悪いだけになるため、ちゃんと畳み込む
-fn box_blur(source: &gtk::gdk_pixbuf::Pixbuf, radius: i32) -> gtk::gdk_pixbuf::Pixbuf {
-	let width = source.width();
-	let height = source.height();
-	let channels = source.n_channels();
-	let rowstride = source.rowstride();
-	let pixels = source.read_pixel_bytes();
-	let mut data: Vec<u8> = Vec::with_capacity((width * height * 4) as usize);
-	for y in 0..height {
-		for x in 0..width {
-			let offset = (y * rowstride + x * channels) as usize;
-			let r = pixels.get(offset).copied().unwrap_or(0);
-			let g = pixels.get(offset + 1).copied().unwrap_or(0);
-			let b = pixels.get(offset + 2).copied().unwrap_or(0);
-			let a = if channels >= 4 {
-				pixels.get(offset + 3).copied().unwrap_or(255)
-			} else {
-				255
-			};
-			data.extend_from_slice(&[r, g, b, a]);
-		}
-	}
-	for _ in 0..3 {
-		data = box_blur_pass(&data, width, height, radius, true);
-		data = box_blur_pass(&data, width, height, radius, false);
-	}
-	gtk::gdk_pixbuf::Pixbuf::from_bytes(
-		&glib::Bytes::from(&data),
-		gtk::gdk_pixbuf::Colorspace::Rgb,
-		true,
-		8,
-		width,
-		height,
-		width * 4,
-	)
-}
-
-//1方向のボックスぼかし(スライディングウィンドウでO(n))
-fn box_blur_pass(
-	data: &[u8],
-	width: i32,
-	height: i32,
-	radius: i32,
-	horizontal: bool,
-) -> Vec<u8> {
-	let mut result = vec![0u8; data.len()];
-	let (outer, inner) = if horizontal {
-		(height, width)
-	} else {
-		(width, height)
-	};
-	let index = |outer_pos: i32, inner_pos: i32| -> usize {
-		let (x, y) = if horizontal {
-			(inner_pos, outer_pos)
-		} else {
-			(outer_pos, inner_pos)
-		};
-		((y * width + x) * 4) as usize
-	};
-	for outer_pos in 0..outer {
-		let mut sum = [0i32; 4];
-		let window = radius * 2 + 1;
-		for i in -radius..=radius {
-			let pos = i.clamp(0, inner - 1);
-			let offset = index(outer_pos, pos);
-			for channel in 0..4 {
-				sum[channel] += data[offset + channel] as i32;
-			}
-		}
-		for inner_pos in 0..inner {
-			let offset = index(outer_pos, inner_pos);
-			for channel in 0..4 {
-				result[offset + channel] = (sum[channel] / window) as u8;
-			}
-			let remove_pos = (inner_pos - radius).clamp(0, inner - 1);
-			let add_pos = (inner_pos + radius + 1).clamp(0, inner - 1);
-			let remove_offset = index(outer_pos, remove_pos);
-			let add_offset = index(outer_pos, add_pos);
-			for channel in 0..4 {
-				sum[channel] +=
-					data[add_offset + channel] as i32 - data[remove_offset + channel] as i32;
-			}
-		}
-	}
-	result
 }
 
 mod imp {
@@ -264,20 +147,23 @@ mod imp {
 				{
 					let root_width = root_widget.width() as f32;
 					let root_height = root_widget.height() as f32;
-					let texture = blurred_background_texture(
-						root_width as i32,
-						root_height as i32,
-					);
-					//ぼかし済み背景を、自分の位置に当たる分だけずらして貼る
+					let texture = background_texture();
+					//背景を窓へcoverで合わせ、GSKのblurノード(GPU)でぼかす
+					let scale = (root_width / texture.width() as f32)
+						.max(root_height / texture.height() as f32);
+					let draw_width = texture.width() as f32 * scale;
+					let draw_height = texture.height() as f32 * scale;
+					snapshot.push_blur(14.0);
 					snapshot.append_texture(
 						&texture,
 						&graphene::Rect::new(
-							-offset_x as f32,
-							-offset_y as f32,
-							root_width,
-							root_height,
+							-offset_x as f32 - (draw_width - root_width) / 2.0,
+							-offset_y as f32 - (draw_height - root_height) / 2.0,
+							draw_width,
+							draw_height,
 						),
 					);
+					snapshot.pop();
 				}
 			}
 			//半透明の白グラデーションを重ねる(PLATEのbackground-image相当)
