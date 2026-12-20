@@ -13,7 +13,7 @@ pub struct Db {
 unsafe impl Send for Db {}
 unsafe impl Sync for Db {}
 
-const DB_VERSION: i64 = 2;
+const DB_VERSION: i64 = 3;
 
 //マイグレーション。添字+1がその版数になる
 const MIGRATION_LIST: &[&str] = &[
@@ -24,6 +24,9 @@ const MIGRATION_LIST: &[&str] = &[
 	 CREATE TABLE CACHE_THUMB (FILE_ID INTEGER NOT NULL PRIMARY KEY, PATH TEXT NOT NULL, SIZE INTEGER NOT NULL, CREATE_AT INTEGER NOT NULL);",
 	//V2: トークン(TPM封印済み、または平文の種)
 	"CREATE TABLE TOKEN (ID INTEGER NOT NULL PRIMARY KEY, DATA BLOB NOT NULL);",
+	//V3: グループごとに最後に開いていた部屋と、ホームで最後に開いていたDM
+	"CREATE TABLE HISTORY_GROUP (GROUP_ID INTEGER NOT NULL PRIMARY KEY, ROOM_ID INTEGER NOT NULL);
+	 CREATE TABLE HISTORY_DM (ID INTEGER NOT NULL PRIMARY KEY, ROOM_ID INTEGER NOT NULL);",
 ];
 
 fn now_sec() -> i64 {
@@ -224,6 +227,36 @@ impl Db {
 		let _ = self.exec("DELETE FROM TOKEN WHERE ID = 1", &[]);
 	}
 
+	//---------- 最後に開いていた部屋 ----------
+	pub fn history_group_get(&self, group_id: i64) -> Option<i64> {
+		self.query_one(
+			"SELECT ROOM_ID FROM HISTORY_GROUP WHERE GROUP_ID = ?1",
+			&[Value::Int(group_id)],
+		)
+		.and_then(|value| value.parse().ok())
+	}
+
+	pub fn history_dm_get(&self) -> Option<i64> {
+		self.query_one("SELECT ROOM_ID FROM HISTORY_DM WHERE ID = 1", &[])
+			.and_then(|value| value.parse().ok())
+	}
+
+	pub fn history_dm_set(&self, room_id: i64) {
+		let _ = self.exec(
+			"INSERT INTO HISTORY_DM (ID, ROOM_ID) VALUES (1, ?1) \
+			 ON CONFLICT(ID) DO UPDATE SET ROOM_ID = excluded.ROOM_ID",
+			&[Value::Int(room_id)],
+		);
+	}
+
+	pub fn history_group_set(&self, group_id: i64, room_id: i64) {
+		let _ = self.exec(
+			"INSERT INTO HISTORY_GROUP (GROUP_ID, ROOM_ID) VALUES (?1, ?2) \
+			 ON CONFLICT(GROUP_ID) DO UPDATE SET ROOM_ID = excluded.ROOM_ID",
+			&[Value::Int(group_id), Value::Int(room_id)],
+		);
+	}
+
 	//---------- 低レベル ----------
 	fn exec(&self, sql: &str, param_list: &[Value]) -> bool {
 		self.run(sql, param_list, false).is_some()
@@ -384,7 +417,7 @@ mod tests {
 			let db = Db::open(&path).unwrap();
 			assert_eq!(
 				db.query_one("SELECT VALUE FROM META WHERE NAME = 'DB_VERSION'", &[]),
-				Some("2".to_string())
+				Some("3".to_string())
 			);
 			assert!(db.setting_set("send_key", "enter"));
 			assert_eq!(db.setting_get("send_key"), Some("enter".to_string()));
@@ -397,6 +430,12 @@ mod tests {
 			assert_eq!(db.cache_file_path(42), None);
 			assert!(db.token_set(&[1, 2, 3]));
 			assert_eq!(db.token_get(), Some(vec![1, 2, 3]));
+			db.history_dm_set(100);
+			db.history_group_set(5, 200);
+			db.history_group_set(5, 201);
+			assert_eq!(db.history_dm_get(), Some(100));
+			assert_eq!(db.history_group_get(5), Some(201));
+			assert_eq!(db.history_group_get(9), None);
 		}
 		//再オープンでマイグレーションが二重に走らない
 		let db = Db::open(&path).unwrap();
