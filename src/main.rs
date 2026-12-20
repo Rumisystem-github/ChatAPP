@@ -4,6 +4,7 @@
 #![allow(clippy::bool_comparison)]
 //Windowsでダブルクリック起動したときにコンソール窓を出さない
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod db;
 mod net;
 mod rsdf;
 
@@ -56,13 +57,27 @@ impl Default for Settings {
 }
 
 impl Settings {
-	//設定ディレクトリのSETTINGS(key=value形式)から読む。
-	//無い・読めない・未知の値は既定値に倒す
-	fn load(config_dir: &std::path::Path) -> Settings {
-		match std::fs::read_to_string(config_dir.join("SETTINGS")) {
-			Ok(text) => Settings::parse(&text),
-			Err(_) => Settings::default(),
+	//SETTINGテーブル(NAME/VALUE)から読む。DBに無ければ旧SETTINGS
+	//ファイルから移行する。未知の値は既定値に倒す
+	fn load(db: &db::Db, config_dir: &std::path::Path) -> Settings {
+		let send_key = db.setting_get("send_key");
+		let newline_key = db.setting_get("newline_key");
+		if send_key.is_none() && newline_key.is_none() {
+			if let Ok(text) = std::fs::read_to_string(config_dir.join("SETTINGS")) {
+				let settings = Settings::parse(&text);
+				settings.save(db);
+				return settings;
+			}
+			return Settings::default();
 		}
+		let mut text = String::new();
+		if let Some(value) = send_key {
+			text.push_str(&format!("send_key={}\n", value));
+		}
+		if let Some(value) = newline_key {
+			text.push_str(&format!("newline_key={}\n", value));
+		}
+		Settings::parse(&text)
 	}
 
 	fn parse(text: &str) -> Settings {
@@ -105,11 +120,15 @@ impl Settings {
 		format!("send_key={}\nnewline_key={}\n", send_key, newline_key)
 	}
 
-	//一時ファイルへ書いてからrenameし、途中で落ちても壊れた設定を残さない
-	fn save(&self, config_dir: &std::path::Path) -> std::io::Result<()> {
-		let tmp_path = config_dir.join("SETTINGS.tmp");
-		std::fs::write(&tmp_path, self.serialize())?;
-		std::fs::rename(&tmp_path, config_dir.join("SETTINGS"))
+	//SETTINGテーブルへNAME/VALUEで保存する
+	fn save(&self, db: &db::Db) -> bool {
+		let mut ok = true;
+		for line in self.serialize().lines() {
+			if let Some((name, value)) = line.split_once('=') {
+				ok = db.setting_set(name, value) && ok;
+			}
+		}
+		ok
 	}
 
 	fn has_conflict(&self) -> bool {
@@ -350,6 +369,7 @@ struct Profile {
 
 struct App {
 	config: Config,
+	db: std::sync::Arc<db::Db>,
 	settings: Settings,
 	auth: Auth,
 	window: gtk::Window,
@@ -1365,6 +1385,26 @@ fn download_file_to(url: String, path: std::path::PathBuf, on_done: impl Fn(bool
 	download_file_to_progress(url, path, |_, _| {}, on_done);
 }
 
+//キャッシュへ落として、完了したらキャッシュ情報をSQLへ記録する
+fn download_to_cache(
+	app: &SharedApp,
+	file: &AttachFile,
+	on_progress: impl Fn(u64, Option<u64>) + 'static,
+	on_done: impl Fn(bool) + 'static,
+) {
+	let db = app.borrow().db.clone();
+	let file_id = file.id;
+	let mimetype = file.mimetype.clone();
+	let path = viewer_temp_path(file);
+	let path_record = path.clone();
+	download_file_to_progress(file.url.clone(), path, on_progress, move |ok| {
+		if ok {
+			db.cache_file_record(file_id, &mimetype, &path_record);
+		}
+		on_done(ok);
+	});
+}
+
 //原本をファイルへストリーミングダウンロードする(サイズ上限なし、別スレッド)
 fn download_file_to_progress(
 	url: String,
@@ -1624,7 +1664,7 @@ fn open_binary_viewer(app: &SharedApp, file: &AttachFile) {
 	let buffer = text_view.buffer();
 	let path = viewer_temp_path(file);
 	//ダウンロード済みなら再ダウンロードせず表示する
-	if cached_viewer_path(file).is_some() {
+	if cached_viewer_path(&app.borrow().db.clone(), file).is_some() {
 		fill_binary_viewer(buffer, path);
 		return;
 	}
@@ -1636,9 +1676,9 @@ fn open_binary_viewer(app: &SharedApp, file: &AttachFile) {
 	}
 	let buffer_progress = buffer.clone();
 	let path_done = path.clone();
-	download_file_to_progress(
-		file.url.clone(),
-		path,
+	download_to_cache(
+		app,
+		file,
 		move |received, total| {
 			buffer_progress.set_text(&match total {
 				Some(total) if total > 0 => format!(
@@ -1676,7 +1716,7 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 	}
 	let path = viewer_temp_path(file);
 	//ダウンロード済みなら再ダウンロードせず再生する
-	if cached_viewer_path(file).is_some() {
+	if cached_viewer_path(&app.borrow().db.clone(), file).is_some() {
 		let video = gtk::Video::for_filename(Some(&path));
 		video.set_autoplay(true);
 		video.set_hexpand(true);
@@ -1686,9 +1726,9 @@ fn open_video_viewer(app: &SharedApp, file: &AttachFile) {
 		return;
 	}
 	let label_progress = label.clone();
-	download_file_to_progress(
-		file.url.clone(),
-		path.clone(),
+	download_to_cache(
+		app,
+		file,
 		move |received, total| {
 			label_progress.set_text(&match total {
 				Some(total) if total > 0 => format!(
@@ -1728,11 +1768,21 @@ fn viewer_temp_path(file: &AttachFile) -> std::path::PathBuf {
 		))
 }
 
-//既にダウンロード済みの一時ファイルがあればそのパス
-fn cached_viewer_path(file: &AttachFile) -> Option<std::path::PathBuf> {
+//既にダウンロード済みのキャッシュがあればそのパス(存在検知はSQL経由。
+//DB導入前のキャッシュは見つけたら記録して引き継ぐ)
+fn cached_viewer_path(
+	db: &db::Db,
+	file: &AttachFile,
+) -> Option<std::path::PathBuf> {
+	if let Some(path) = db.cache_file_path(file.id) {
+		return Some(path);
+	}
 	let path = viewer_temp_path(file);
 	match std::fs::metadata(&path) {
-		Ok(metadata) if metadata.len() > 0 => Some(path),
+		Ok(metadata) if metadata.len() > 0 => {
+			db.cache_file_record(file.id, &file.mimetype, &path);
+			Some(path)
+		}
 		_ => None,
 	}
 }
@@ -1784,6 +1834,7 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 	window.set_child(Some(&vbox));
 
 	//保存: 保存先を選んで原本をダウンロードする
+	let app_save = app.clone();
 	let file_save = file.clone();
 	let window_save = window.clone();
 	save_button.connect_clicked(move |_| {
@@ -1800,11 +1851,12 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 			extension_from_mimetype(&file_save.mimetype)
 		));
 		let file_dialog = file_save.clone();
+		let app_dialog = app_save.clone();
 		dialog.connect_response(move |dialog, response| {
 			if response == gtk::ResponseType::Accept {
 				if let Some(path) = dialog.file().and_then(|file| file.path()) {
 					//ダウンロード済みならコピーで済ませる
-					match cached_viewer_path(&file_dialog) {
+					match cached_viewer_path(&app_dialog.borrow().db.clone(), &file_dialog) {
 						Some(cached) => {
 							let _ = std::fs::copy(&cached, &path);
 						}
@@ -1820,11 +1872,12 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 	});
 
 	//既定のアプリで開く: 一時ファイルへ落としてOSに渡す
+	let app_open = app.clone();
 	let file_open = file.clone();
 	let window_open = window.clone();
 	open_button.connect_clicked(move |_| {
 		//ダウンロード済みならそのまま開く
-		if let Some(path) = cached_viewer_path(&file_open) {
+		if let Some(path) = cached_viewer_path(&app_open.borrow().db.clone(), &file_open) {
 			let uri = format!("file://{}", path.display());
 			gtk::show_uri(Some(&window_open), &uri, gdk::CURRENT_TIME);
 			return;
@@ -1836,7 +1889,7 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 		let path = viewer_temp_path(&file_open);
 		let window_done = window_open.clone();
 		let path_done = path.clone();
-		download_file_to(file_open.url.clone(), path, move |ok| {
+		download_to_cache(&app_open, &file_open, |_, _| {}, move |ok| {
 			if ok {
 				let uri = format!("file://{}", path_done.display());
 				gtk::show_uri(Some(&window_done), &uri, gdk::CURRENT_TIME);
@@ -2193,7 +2246,9 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 					if borrowed.file_image_fetching.contains(&file.id) == false {
 						borrowed.file_image_fetching.insert(file.id);
 						let sender = borrowed.job_sender.clone();
+						let db = borrowed.db.clone();
 						let file_id = file.id;
+						let mimetype = file.mimetype.clone();
 						let url = file.url.clone();
 						let cache_path = viewer_temp_path(file);
 						std::thread::spawn(move || {
@@ -2202,8 +2257,8 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 								let thumb_path = net::cache_dir()
 									.join("thumb")
 									.join(format!("file-{}.png", file_id));
-								match std::fs::read(&thumb_path) {
-									Ok(data) if data.is_empty() == false => {
+								match db.cache_thumb_path(file_id).and_then(|path| std::fs::read(path).ok()) {
+									Some(data) if data.is_empty() == false => {
 										Some(FileImageData::Bytes(data))
 									}
 									_ => {
@@ -2211,7 +2266,8 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 										//本体がキャッシュにあればそれを使い、無ければ
 										//ffmpegにURLを直接読ませる(Rangeで必要な分だけ)。
 										//それも駄目なら16MiB以下の動画だけ落として取る
-										let cached = std::fs::metadata(&cache_path)
+										let cached = db.cache_file_path(file_id).is_some()
+											|| std::fs::metadata(&cache_path)
 											.map(|metadata| metadata.len() > 0)
 											.unwrap_or(false);
 										let frame = if cached {
@@ -2258,6 +2314,7 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 										};
 										if let Some(frame) = &frame {
 											write_cache_file(&thumb_path, frame);
+											db.cache_thumb_record(file_id, &thumb_path);
 										}
 										frame.map(FileImageData::Bytes)
 									}
@@ -2267,10 +2324,12 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 								//16MiBを超える画像・GIFもプレビューできるよう、
 								//上限なしのストリーミングでキャッシュへ落とす。
 								//GIFは一気にメモリへ読まずパスだけ返す
-								let cached = std::fs::metadata(&cache_path)
+								let cached = db.cache_file_path(file_id).is_some()
+									|| std::fs::metadata(&cache_path)
 									.map(|metadata| metadata.len() > 0)
 									.unwrap_or(false);
 								let ready = if cached {
+									db.cache_file_record(file_id, &mimetype, &cache_path);
 									true
 								} else {
 									if let Some(dir) = cache_path.parent() {
@@ -2284,7 +2343,9 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 									);
 									let ok = downloaded
 										&& std::fs::rename(&part_path, &cache_path).is_ok();
-									if ok == false {
+									if ok {
+										db.cache_file_record(file_id, &mimetype, &cache_path);
+									} else {
 										let _ = std::fs::remove_file(&part_path);
 									}
 									ok
@@ -5122,16 +5183,13 @@ fn show_join_request_dialog(app: &SharedApp, group_id: i64, root: &Value) {
 //設定を反映して保存する。保存に失敗したら統一エラー表示で知らせる
 //(その場の反映自体は済んでいる)
 fn apply_settings(app: &SharedApp, settings: Settings) {
-	let config_dir = {
+	let db = {
 		let mut borrowed = app.borrow_mut();
 		borrowed.settings = settings;
-		borrowed.config.config_dir.clone()
+		borrowed.db.clone()
 	};
-	if let Err(error) = settings.save(&config_dir) {
-		show_error(
-			&app.borrow(),
-			&format!("設定を保存できませんでした: {}", error),
-		);
+	if settings.save(&db) == false {
+		show_error(&app.borrow(), "設定を保存できませんでした");
 	}
 }
 
@@ -5257,6 +5315,8 @@ fn show_settings(app: &SharedApp) {
 		let update_cache_size = update_cache_size.clone();
 		cache_clear_button.connect_clicked(move |_| {
 			let _ = std::fs::remove_dir_all(net::cache_dir());
+			app.borrow().db.cache_clear_record();
+			app.borrow().db.log("info", "キャッシュをクリア");
 			//メモリ上の画像キャッシュも捨てて再取得させる
 			let mut borrowed = app.borrow_mut();
 			borrowed.file_image_cache.clear();
@@ -5953,8 +6013,18 @@ fn build_ui_and_run(
 	let (job_sender, job_receiver) = channel::<Job>();
 	let (stream_sender, stream_receiver) = channel::<StreamMessage>();
 
+	//アプリ内SQLiteは設定ディレクトリに置く
+	//(Linux ~/.config/rumichat、macOS Library/Application Support/rumichat、
+	//Windows %APPDATA%\rumichat)
+	let db = std::sync::Arc::new(
+		db::Db::open(&config.config_dir.join("rumichat.db"))
+			.or_else(|| db::Db::open(std::path::Path::new(":memory:")))
+			.expect("SQLiteを開けない"),
+	);
+	db.log("info", "起動");
 	let app: SharedApp = Rc::new(RefCell::new(App {
-		settings: Settings::load(&config.config_dir),
+		db: db.clone(),
+		settings: Settings::load(&db, &config.config_dir),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
