@@ -795,7 +795,8 @@ jobs:
           codesign --force --sign - "${app}"
           codesign --verify "${app}"
 
-          hdiutil create -volname "rumichat ${TAG}" \
+          # APFSだと古いmacOSでマウントできないためHFS+にする
+          hdiutil create -volname "rumichat ${TAG}" -fs HFS+ \
             -srcfolder dmg_root -ov -format UDZO "dist/${dist}.dmg"
           rm -rf dmg_root stage_arm64 stage_x86_64
 
