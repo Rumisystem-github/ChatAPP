@@ -935,6 +935,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gtk2
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
       - name: Rust (macOS)
         if: runner.os == 'macOS'
         shell: bash
