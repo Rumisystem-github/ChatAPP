@@ -92,7 +92,12 @@ fn blurred_background_texture(root_width: i32, root_height: i32) -> gdk::Texture
 	let generation = GENERATION.with(|generation| generation.get());
 	if let Some(texture) = BLURRED.with(|blurred| {
 		blurred.borrow().as_ref().and_then(|(width, height, cached_generation, texture)| {
-			if *width == root_width && *height == root_height && *cached_generation == generation {
+			//リサイズ中は多少サイズがずれても前のぼかしを伸ばして貼る。
+			//毎フレーム再計算するとリサイズが重くなるため
+			if (*width - root_width).abs() <= 64
+				&& (*height - root_height).abs() <= 64
+				&& *cached_generation == generation
+			{
 				Some(texture.clone())
 			} else {
 				None
@@ -102,9 +107,9 @@ fn blurred_background_texture(root_width: i32, root_height: i32) -> gdk::Texture
 		return texture;
 	}
 	let source = background_pixbuf();
-	//半分の解像度で処理する(ぼかし半径も半分にする)
-	let half_width = (root_width / 2).max(1);
-	let half_height = (root_height / 2).max(1);
+	//1/4の解像度で処理する(ぼかし半径も1/4にする)
+	let half_width = (root_width / 4).max(1);
+	let half_height = (root_height / 4).max(1);
 	let scale = (half_width as f64 / source.width() as f64)
 		.max(half_height as f64 / source.height() as f64);
 	let scaled_width = ((source.width() as f64 * scale) as i32).max(1);
@@ -124,7 +129,7 @@ fn blurred_background_texture(root_width: i32, root_height: i32) -> gdk::Texture
 		half_width.min(scaled.width()),
 		half_height.min(scaled.height()),
 	);
-	let blurred = box_blur(&cropped, 7);
+	let blurred = box_blur(&cropped, 4);
 	let texture = gdk::Texture::for_pixbuf(&blurred);
 	BLURRED.with(|blurred_cache| {
 		*blurred_cache.borrow_mut() =
