@@ -6403,7 +6403,7 @@ fn restart_self() -> ! {
 
 
 //同梱フォント(UDEV Gothic)の置き場所を探す。
-//配布物ではshare/fonts、開発時のcargo runではリポジトリ直下のfonts
+//配布物ではshare/fonts、開発時のcargo runではリポジトリ直下のasset/font
 fn bundled_font_dir(
 	root_list: &[std::path::PathBuf],
 	exe_dir: &std::path::Path,
@@ -6412,7 +6412,13 @@ fn bundled_font_dir(
 		.iter()
 		.map(|root| root.join("share").join("fonts"))
 		.collect();
-	candidate_list.push(exe_dir.join("..").join("..").join("fonts"));
+	candidate_list.push(
+		exe_dir
+			.join("..")
+			.join("..")
+			.join("asset")
+			.join("font"),
+	);
 	candidate_list.push(exe_dir.join("fonts"));
 	candidate_list
 		.into_iter()
@@ -6586,7 +6592,7 @@ fn setup_bundled_runtime(config: &Config) {
 		Some(root) => root.clone(),
 		None => {
 			//同梱データが無い開発時でも、リポジトリ直下の
-			//fontsだけは使えるようにする
+			//asset/fontだけは使えるようにする
 			if let Some(font_dir) = bundled_font_dir(&root_list, &exe_dir) {
 				setup_bundled_font(config, None, &font_dir);
 			}
