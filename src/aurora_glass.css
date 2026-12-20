@@ -7,6 +7,7 @@ GTKのCSSにはbackdrop-filterが無いため、ぼかしは再現できない�
 @define-color primary_hover #FFD2E1;
 @define-color secondary #A8EDEA;
 @define-color secondary_tr #D4FFFC;
+@define-color secondary_hover #AFE4E1;
 @define-color link #0F766E;
 @define-color plate_border rgba(131, 131, 131, 0.35);
 
@@ -48,11 +49,8 @@ window {
 #left-list row:selected label { color: #000; font-weight: bold; }
 
 button {
-	background-image: linear-gradient(0deg,
-		rgba(255, 255, 255, 0.35),
-		rgba(234, 234, 234, 0.30) 30%,
-		rgba(255, 255, 255, 0.18) 55%,
-		rgba(0, 0, 0, 0.03));
+	/*ボタンは全部セカンダリカラー*/
+	background-image: linear-gradient(135deg, @secondary_tr, @secondary);
 	border: 1px solid @plate_border;
 	border-radius: 5px;
 	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 2px 6px rgba(0, 0, 0, 0.06);
@@ -61,12 +59,11 @@ button {
 }
 
 button:hover {
-	background-image: linear-gradient(135deg,
-		rgba(255, 238, 243, 0.9), rgba(212, 255, 252, 0.9));
+	background-image: linear-gradient(135deg, @secondary, @secondary_hover);
 }
 
 button:active, button:checked {
-	background-image: linear-gradient(135deg, @primary, @secondary);
+	background-image: linear-gradient(135deg, @secondary_hover, @secondary);
 }
 
 button:disabled { opacity: 0.45; }
