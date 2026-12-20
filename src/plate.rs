@@ -67,7 +67,10 @@ fn solid_pixbuf(from: (f64, f64, f64), to: (f64, f64, f64)) -> gtk::gdk_pixbuf::
 //背景画像を設定する。Noneで既定のオーロラグラデーション
 pub fn set_background_image(path: Option<&std::path::Path>) {
 	let pixbuf = match path {
-		Some(path) => gtk::gdk_pixbuf::Pixbuf::from_file(path).ok(),
+		//VRAMを食わないよう、背景画像は最大1920x1080へ縮小して読む
+		Some(path) => {
+			gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 1920, 1080, true).ok()
+		}
 		None => None,
 	};
 	BACKGROUND.with(|background| {
