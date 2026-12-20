@@ -398,6 +398,8 @@ struct App {
 	pending_file_box: gtk::Grid,
 	//添付画像のキャッシュ(ファイルID→Pixbuf。失敗はNoneで覚えて再取得しない)
 	file_image_cache: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
+	//表示用テクスチャのキャッシュ(遷移ごとの再アップロードを防ぐ)
+	file_texture_cache: HashMap<i64, gdk::Texture>,
 	//GIF等のアニメーション(静止画は入れない)
 	file_animation_cache: HashMap<i64, std::path::PathBuf>,
 	file_image_fetching: HashSet<i64>,
@@ -2050,8 +2052,11 @@ fn animate_picture(
 			Some(picture) => picture,
 			None => return glib::ControlFlow::Break,
 		};
-		if let Some(frame) = player.borrow_mut().tick() {
-			picture.set_pixbuf(Some(&frame));
+		//画面外のGIFはデコードしない(遷移や履歴で溜まると重くなる)
+		if picture.is_mapped() {
+			if let Some(frame) = player.borrow_mut().tick() {
+				picture.set_pixbuf(Some(&frame));
+			}
 		}
 		glib::ControlFlow::Continue
 	});
@@ -2445,8 +2450,17 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 			ImageState::Ready(pixbuf) => {
 				let scaled = scale_attach_pixbuf(&pixbuf);
 				//GtkImageはpixel_sizeで正方形になるため、比率どおりの
-				//大きさになるPictureを使う
-				let image = gtk::Picture::for_pixbuf(&scaled);
+				//大きさになるPictureを使う。テクスチャはキャッシュして
+				//遷移ごとの再生成を防ぐ
+				let texture = {
+					let mut borrowed = app.borrow_mut();
+					borrowed
+						.file_texture_cache
+						.entry(file.id)
+						.or_insert_with(|| gdk::Texture::for_pixbuf(&scaled))
+						.clone()
+				};
+				let image = gtk::Picture::for_paintable(&texture);
 				image.set_content_fit(gtk::ContentFit::Contain);
 				image.set_can_shrink(true);
 				image.set_size_request(scaled.width(), scaled.height());
@@ -5658,6 +5672,7 @@ fn show_settings(app: &SharedApp) {
 			//メモリ上の画像キャッシュも捨てて再取得させる
 			let mut borrowed = app.borrow_mut();
 			borrowed.file_image_cache.clear();
+			borrowed.file_texture_cache.clear();
 			borrowed.file_animation_cache.clear();
 			borrowed.file_head_cache.clear();
 			drop(borrowed);
@@ -6407,6 +6422,7 @@ fn build_ui_and_run(
 		pending_file_bar: pending_file_bar.clone(),
 		pending_file_box: pending_file_box.clone(),
 		file_image_cache: HashMap::new(),
+		file_texture_cache: HashMap::new(),
 		file_animation_cache: HashMap::new(),
 		file_image_fetching: HashSet::new(),
 		file_head_cache: HashMap::new(),
