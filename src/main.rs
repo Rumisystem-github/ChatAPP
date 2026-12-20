@@ -1721,6 +1721,8 @@ impl GifStreamPlayer {
 
 	fn restart(&mut self) {
 		use gdk_pixbuf::prelude::PixbufLoaderExt;
+		//closeせずに捨てると警告が出る
+		let _ = self.loader.close();
 		self.loader = gdk_pixbuf::PixbufLoader::new();
 		if let Some((max_width, max_height)) = self.max_size {
 			self.loader
@@ -1758,6 +1760,7 @@ impl GifStreamPlayer {
 					Ok(count) => {
 						if self.loader.write(&buf[..count]).is_err() {
 							self.eof = true;
+							let _ = self.loader.close();
 						}
 					}
 					Err(_) => self.eof = true,
@@ -1790,6 +1793,13 @@ impl GifStreamPlayer {
 			}
 		}
 		None
+	}
+}
+
+impl Drop for GifStreamPlayer {
+	fn drop(&mut self) {
+		use gdk_pixbuf::prelude::PixbufLoaderExt;
+		let _ = self.loader.close();
 	}
 }
 
@@ -1834,6 +1844,7 @@ fn load_full_image(
 	let mut buf = vec![0u8; 256 * 1024];
 	loop {
 		if let Some(pixbuf) = loader.pixbuf() {
+			let _ = loader.close();
 			return Some((pixbuf, if is_gif { Some(path) } else { None }));
 		}
 		match file_handle.read(&mut buf) {
@@ -1845,10 +1856,14 @@ fn load_full_image(
 			}
 			Ok(count) => {
 				if loader.write(&buf[..count]).is_err() {
+					let _ = loader.close();
 					return None;
 				}
 			}
-			Err(_) => return None,
+			Err(_) => {
+				let _ = loader.close();
+				return None;
+			}
 		}
 	}
 }
