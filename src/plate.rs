@@ -18,8 +18,50 @@ pub fn set_enabled(enabled: bool) {
 	ENABLED.with(|flag| flag.set(enabled));
 }
 
-//背景画像を設定する(将来の設定画面用)。Noneで既定のオーロラグラデーション
-#[allow(dead_code)]
+pub fn set_background_pixbuf(pixbuf: Option<gtk::gdk_pixbuf::Pixbuf>) {
+	BACKGROUND.with(|background| {
+		*background.borrow_mut() = pixbuf;
+	});
+}
+
+//単色背景
+pub fn set_background_solid(color: (f64, f64, f64)) {
+	set_background_pixbuf(Some(solid_pixbuf(color, color)));
+}
+
+//2色グラデーション背景(左上から右下)
+pub fn set_background_gradient(from: (f64, f64, f64), to: (f64, f64, f64)) {
+	set_background_pixbuf(Some(solid_pixbuf(from, to)));
+}
+
+fn solid_pixbuf(from: (f64, f64, f64), to: (f64, f64, f64)) -> gtk::gdk_pixbuf::Pixbuf {
+	let width = 640i32;
+	let height = 400i32;
+	let mut data = Vec::with_capacity((width * height * 4) as usize);
+	for y in 0..height {
+		for x in 0..width {
+			let t = (x as f64 / width as f64 + y as f64 / height as f64) / 2.0;
+			let mix = |a: f64, b: f64| ((a + (b - a) * t) * 255.0) as u8;
+			data.extend_from_slice(&[
+				mix(from.0, to.0),
+				mix(from.1, to.1),
+				mix(from.2, to.2),
+				255,
+			]);
+		}
+	}
+	gtk::gdk_pixbuf::Pixbuf::from_bytes(
+		&glib::Bytes::from(&data),
+		gtk::gdk_pixbuf::Colorspace::Rgb,
+		true,
+		8,
+		width,
+		height,
+		width * 4,
+	)
+}
+
+//背景画像を設定する。Noneで既定のオーロラグラデーション
 pub fn set_background_image(path: Option<&std::path::Path>) {
 	let pixbuf = match path {
 		Some(path) => gtk::gdk_pixbuf::Pixbuf::from_file(path).ok(),

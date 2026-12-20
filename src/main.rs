@@ -382,6 +382,7 @@ struct App {
 	theme_css: gtk::CssProvider,
 	group_icon_shape: String,
 	group_icon_css: gtk::CssProvider,
+	background_css: gtk::CssProvider,
 	auth: Auth,
 	window: gtk::Window,
 	group_bar: gtk::Box,
@@ -5833,6 +5834,80 @@ fn apply_group_icon_shape(app: &SharedApp, shape: &str) {
 	let _ = db.setting_set("group_icon_shape", shape);
 }
 
+fn parse_hex_color(text: &str) -> (f64, f64, f64) {
+	let text = text.trim_start_matches('#');
+	if text.len() == 6 {
+		let parse = |range: std::ops::Range<usize>| {
+			u8::from_str_radix(&text[range], 16).unwrap_or(255) as f64 / 255.0
+		};
+		(parse(0..2), parse(2..4), parse(4..6))
+	} else {
+		(0.96, 0.98, 0.98)
+	}
+}
+
+fn color_to_hex(color: gdk::RGBA) -> String {
+	format!(
+		"#{:02X}{:02X}{:02X}",
+		(color.red() * 255.0) as u8,
+		(color.green() * 255.0) as u8,
+		(color.blue() * 255.0) as u8
+	)
+}
+
+//背景設定を適用する。種類はdefault/solid/gradient/image
+fn apply_background(app: &SharedApp) {
+	let (css_provider, db) = {
+		let borrowed = app.borrow();
+		(borrowed.background_css.clone(), borrowed.db.clone())
+	};
+	let kind = db
+		.setting_get("background_type")
+		.unwrap_or_else(|| "default".to_string());
+	let color1 = db
+		.setting_get("background_color1")
+		.unwrap_or_else(|| "#FED6E3".to_string());
+	let color2 = db
+		.setting_get("background_color2")
+		.unwrap_or_else(|| "#A8EDEA".to_string());
+	let image = db.setting_get("background_image").unwrap_or_default();
+	let css = match kind.as_str() {
+		"solid" => {
+			plate::set_background_solid(parse_hex_color(&color1));
+			format!("window {{ background: {color1}; }}")
+		}
+		"gradient" => {
+			plate::set_background_gradient(
+				parse_hex_color(&color1),
+				parse_hex_color(&color2),
+			);
+			format!(
+				"window {{ background: linear-gradient(135deg, {color1}, {color2}); }}"
+			)
+		}
+		"image" if image.is_empty() == false => {
+			plate::set_background_image(Some(std::path::Path::new(&image)));
+			format!(
+				"window {{ background-image: url(\"file://{image}\"); \
+				 background-size: cover; background-position: center; }}"
+			)
+		}
+		_ => {
+			plate::set_background_image(None);
+			String::new()
+		}
+	};
+	css_provider.load_from_data(&css);
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
+			&css_provider,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+		);
+	}
+	app.borrow().window.queue_draw();
+}
+
 fn apply_font(app: &SharedApp, font_family: &str) {
 	let (css_provider, db) = {
 		let mut borrowed = app.borrow_mut();
@@ -6008,6 +6083,102 @@ fn show_settings(app: &SharedApp) {
 					"circle"
 				},
 			);
+		});
+	}
+	//背景:既定・単色・グラデーション・画像
+	let background_dropdown =
+		gtk::DropDown::from_strings(&["既定", "単色", "グラデーション", "画像"]);
+	background_dropdown.set_hexpand(true);
+	let background_kind_list = ["default", "solid", "gradient", "image"];
+	{
+		let current = app
+			.borrow()
+			.db
+			.setting_get("background_type")
+			.unwrap_or_else(|| "default".to_string());
+		let index = background_kind_list
+			.iter()
+			.position(|kind| *kind == current)
+			.unwrap_or(0);
+		background_dropdown.set_selected(index as u32);
+	}
+	appearance_page.attach(&settings_row_label("背景"), 0, 3, 1, 1);
+	appearance_page.attach(&background_dropdown, 1, 3, 1, 1);
+	{
+		let app = app.clone();
+		background_dropdown.connect_selected_notify(move |dropdown| {
+			let kind =
+				background_kind_list[dropdown.selected() as usize];
+			let _ = app.borrow().db.setting_set("background_type", kind);
+			apply_background(&app);
+		});
+	}
+	let color_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+	for (key, default_color) in [
+		("background_color1", "#FED6E3"),
+		("background_color2", "#A8EDEA"),
+	] {
+		let color = parse_hex_color(
+			&app.borrow()
+				.db
+				.setting_get(key)
+				.unwrap_or_else(|| default_color.to_string()),
+		);
+		#[allow(deprecated)]
+		let button = gtk::ColorButton::new();
+		button.set_rgba(&gdk::RGBA::new(
+			color.0 as f32,
+			color.1 as f32,
+			color.2 as f32,
+			1.0,
+		));
+		let app_color = app.clone();
+		button.connect_color_set(move |button| {
+			let _ = app_color
+				.borrow()
+				.db
+				.setting_set(key, &color_to_hex(button.rgba()));
+			apply_background(&app_color);
+		});
+		color_box.append(&button);
+	}
+	appearance_page.attach(&settings_row_label("背景の色"), 0, 4, 1, 1);
+	appearance_page.attach(&color_box, 1, 4, 1, 1);
+	let image_button = gtk::Button::with_label("背景画像を選ぶ");
+	appearance_page.attach(&settings_row_label("背景画像"), 0, 5, 1, 1);
+	appearance_page.attach(&image_button, 1, 5, 1, 1);
+	{
+		let app = app.clone();
+		image_button.connect_clicked(move |button| {
+			let dialog = gtk::FileChooserNative::new(
+				Some("背景画像を選ぶ"),
+				button
+					.root()
+					.and_then(|root| root.downcast::<gtk::Window>().ok())
+					.as_ref(),
+				gtk::FileChooserAction::Open,
+				Some("開く"),
+				Some("キャンセル"),
+			);
+			let app_dialog = app.clone();
+			dialog.connect_response(move |dialog, response| {
+				if response == gtk::ResponseType::Accept {
+					if let Some(path) =
+						dialog.file().and_then(|file| file.path())
+					{
+						let _ = app_dialog.borrow().db.setting_set(
+							"background_image",
+							&path.display().to_string(),
+						);
+						let _ = app_dialog
+							.borrow()
+							.db
+							.setting_set("background_type", "image");
+						apply_background(&app_dialog);
+					}
+				}
+			});
+			dialog.show();
 		});
 	}
 	notebook.append_page(
@@ -6860,6 +7031,7 @@ fn build_ui_and_run(
 			.setting_get("group_icon_shape")
 			.unwrap_or_else(|| "circle".to_string()),
 		group_icon_css: gtk::CssProvider::new(),
+		background_css: gtk::CssProvider::new(),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
@@ -7208,6 +7380,7 @@ fn build_ui_and_run(
 		apply_theme(&app, &theme_name);
 		let group_icon_shape = app.borrow().group_icon_shape.clone();
 		apply_group_icon_shape(&app, &group_icon_shape);
+		apply_background(&app);
 	}
 	window.present();
 	app.borrow().rebuild_member_icons();
