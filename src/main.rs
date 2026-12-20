@@ -7082,6 +7082,7 @@ fn center_splash(window: &gtk::Window) {
 
 #[cfg(target_os = "windows")]
 fn center_splash_windows(window: &gtk::Window) {
+	#[link(name = "user32")]
 	extern "system" {
 		fn gdk_win32_surface_get_handle(surface: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 		fn GetSystemMetrics(index: i32) -> i32;
@@ -7116,6 +7117,7 @@ fn center_splash_windows(window: &gtk::Window) {
 
 #[cfg(target_os = "macos")]
 fn center_splash_macos(window: &gtk::Window) {
+	#[link(name = "objc")]
 	extern "C" {
 		fn gdk_macos_surface_get_native_window(
 			surface: *mut std::ffi::c_void,
@@ -7150,6 +7152,7 @@ fn center_splash_linux(window: &gtk::Window) {
 	if std::env::var_os("DISPLAY").is_none() {
 		return;
 	}
+	#[link(name = "X11")]
 	extern "C" {
 		fn gdk_x11_surface_get_xid(surface: *mut std::ffi::c_void) -> u64;
 		fn XOpenDisplay(name: *const u8) -> *mut std::ffi::c_void;
