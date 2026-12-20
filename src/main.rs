@@ -451,6 +451,8 @@ struct App {
 	scroll_anchor_generation: u64,
 	//部屋を開いた直後、遡っていた位置へ戻る途中か(部屋ID, メッセージID, ずれ)
 	restore_scroll: Option<(i64, i64, f64)>,
+	//キャッシュから表示中はキャッシュへ書き戻さない
+	inserting_from_cache: bool,
 	//スクロール位置の保存を間引くための前回保存時刻
 	scroll_save_last: std::time::Instant,
 	//一番下に張り付いているか。新規メッセージで自動スクロールする条件で、
@@ -2977,8 +2979,9 @@ fn insert_message_value(app: &SharedApp, message: &Value) -> bool {
 		None => text,
 	};
 	let file_list = parse_attach_file_list(message);
-	//メッセージキャッシュへ保存する(画面遷移で即表示するため)
-	{
+	//メッセージキャッシュへ保存する(画面遷移で即表示するため)。
+	//キャッシュから出した分は書き戻さない(遷移ごとの書き込み増幅を防ぐ)
+	if app.borrow().inserting_from_cache == false {
 		let room_id = value_i64(message.get("ROOM_ID"))
 			.or(app.borrow().current_room_id);
 		if let Some(room_id) = room_id {
@@ -3282,6 +3285,7 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 			.borrow()
 			.db
 			.cache_message_list(room_id, HISTORY_LIMIT as i64);
+		app.borrow_mut().inserting_from_cache = true;
 		for cached in &cached_list {
 			let file_array: Vec<Value> = cached
 				.file_list
@@ -3311,6 +3315,7 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 			]);
 			insert_message_value(app, &message);
 		}
+		app.borrow_mut().inserting_from_cache = false;
 		if cached_list.is_empty() == false {
 			let mut borrowed = app.borrow_mut();
 			borrowed.oldest_message_id = borrowed
@@ -6446,6 +6451,7 @@ fn build_ui_and_run(
 		pending_scroll_anchor: Rc::new(RefCell::new(None)),
 		scroll_anchor_generation: 0,
 		restore_scroll: None,
+		inserting_from_cache: false,
 		scroll_save_last: std::time::Instant::now(),
 		stick_to_bottom: Rc::new(Cell::new(true)),
 		inserting_older: false,

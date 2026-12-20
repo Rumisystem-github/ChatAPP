@@ -68,6 +68,9 @@ impl Db {
 		let db = Db {
 			handle: Mutex::new(handle),
 		};
+		//書き込みでGUIを止めないようWAL+同期緩和(キャッシュ用途で十分)
+		let _ = db.exec("PRAGMA journal_mode = WAL", &[]);
+		let _ = db.exec("PRAGMA synchronous = NORMAL", &[]);
 		if db.migrate() == false {
 			return None;
 		}
@@ -343,43 +346,54 @@ impl Db {
 		}
 	}
 
-	//部屋の最新limit件を新しい順で返す
+	//部屋の最新limit件を新しい順で返す(添付も1クエリで取る)
 	pub fn cache_message_list(&self, room_id: i64, limit: i64) -> Vec<CachedMessage> {
 		let row_list = self.query_rows(
-			"SELECT ID, USER_ID, TEXT, CREATE_AT FROM CACHE_MESSAGE \
-			 WHERE ROOM_ID = ?1 ORDER BY ID DESC LIMIT ?2",
+			"SELECT M.ID, M.USER_ID, M.TEXT, M.CREATE_AT, \
+			 F.NUMBER, F.FILE_ID, F.MIMETYPE, F.URL \
+			 FROM (SELECT ID, USER_ID, TEXT, CREATE_AT FROM CACHE_MESSAGE \
+			 WHERE ROOM_ID = ?1 ORDER BY ID DESC LIMIT ?2) M \
+			 LEFT JOIN CACHE_MESSAGE_FILE F ON F.MESSAGE_ID = M.ID \
+			 ORDER BY M.ID DESC, F.NUMBER",
 			&[Value::Int(room_id), Value::Int(limit)],
 		);
-		row_list
-			.into_iter()
-			.filter_map(|column_list| {
-				let message_id = column_list.first()?.parse().ok()?;
-				let file_list = self
-					.query_rows(
-						"SELECT NUMBER, FILE_ID, MIMETYPE, URL \
-						 FROM CACHE_MESSAGE_FILE WHERE MESSAGE_ID = ?1 \
-						 ORDER BY NUMBER",
-						&[Value::Int(message_id)],
-					)
-					.into_iter()
-					.filter_map(|file_column_list| {
-						Some(CachedMessageFile {
-							number: file_column_list.first()?.parse().ok()?,
-							file_id: file_column_list.get(1)?.parse().ok()?,
-							mimetype: file_column_list.get(2)?.clone(),
-							url: file_column_list.get(3)?.clone(),
-						})
-					})
-					.collect();
-				Some(CachedMessage {
+		let mut message_list: Vec<CachedMessage> = Vec::new();
+		for column_list in row_list {
+			let message_id = match column_list.first().and_then(|v| v.parse().ok()) {
+				Some(id) => id,
+				None => continue,
+			};
+			if message_list
+				.last()
+				.map(|message: &CachedMessage| message.message_id)
+				!= Some(message_id)
+			{
+				message_list.push(CachedMessage {
 					message_id,
-					user_id: column_list.get(1)?.parse().ok()?,
-					text: column_list.get(2)?.clone(),
-					create_at: column_list.get(3)?.clone(),
-					file_list,
-				})
-			})
-			.collect()
+					user_id: column_list
+						.get(1)
+						.and_then(|v| v.parse().ok())
+						.unwrap_or(0),
+					text: column_list.get(2).cloned().unwrap_or_default(),
+					create_at: column_list.get(3).cloned().unwrap_or_default(),
+					file_list: Vec::new(),
+				});
+			}
+			if let (Some(number), Some(file_id)) = (
+				column_list.get(4).and_then(|v| v.parse().ok()),
+				column_list.get(5).and_then(|v| v.parse().ok()),
+			) {
+				if let Some(message) = message_list.last_mut() {
+					message.file_list.push(CachedMessageFile {
+						number,
+						file_id,
+						mimetype: column_list.get(6).cloned().unwrap_or_default(),
+						url: column_list.get(7).cloned().unwrap_or_default(),
+					});
+				}
+			}
+		}
+		message_list
 	}
 
 	pub fn cache_message_update_text(&self, message_id: i64, text: &str) {
