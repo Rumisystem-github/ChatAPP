@@ -6870,20 +6870,36 @@ fn splash_window() -> gtk::Window {
 	let loading = gtk::Picture::new();
 	loading.set_size_request(28, 28);
 	loading.set_can_shrink(true);
+	loading.set_hexpand(false);
+	loading.set_vexpand(false);
+	loading.set_halign(gtk::Align::Center);
+	loading.set_valign(gtk::Align::Center);
 	loading.set_content_fit(gtk::ContentFit::Contain);
 	let gif_loader = gdk_pixbuf::PixbufLoader::new();
 	let _ = gif_loader.write(include_bytes!("../asset/splash/loading.gif"));
 	let _ = gif_loader.close();
 	if let Some(animation) = gif_loader.animation() {
 		let iter = animation.iter(Some(std::time::SystemTime::now()));
-		loading.set_pixbuf(Some(&iter.pixbuf()));
+		if let Some(frame) = iter.pixbuf().scale_simple(
+			28,
+			28,
+			gdk_pixbuf::InterpType::Bilinear,
+		) {
+			loading.set_pixbuf(Some(&frame));
+		}
 		let loading_weak = loading.downgrade();
 		glib::timeout_add_local(Duration::from_millis(50), move || {
 			let Some(loading) = loading_weak.upgrade() else {
 				return glib::ControlFlow::Break;
 			};
 			iter.advance(std::time::SystemTime::now());
-			loading.set_pixbuf(Some(&iter.pixbuf()));
+			if let Some(frame) = iter.pixbuf().scale_simple(
+			28,
+			28,
+			gdk_pixbuf::InterpType::Bilinear,
+		) {
+			loading.set_pixbuf(Some(&frame));
+		}
 			glib::ControlFlow::Continue
 		});
 	}
