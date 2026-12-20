@@ -246,9 +246,13 @@ fn newline_key_from_index(index: u32) -> NewlineKey {
 }
 
 enum FileImageData {
+	//動画サムネPNG(小さい)だけバイト列で渡す
 	Bytes(Vec<u8>),
 	//GIFは一気にメモリへ読まず、ファイルからストリーミング再生する
 	GifPath(std::path::PathBuf),
+	//静止画も原本を一気にメモリへ読まず、パスだけ渡して
+	//少しずつ読んで表示サイズへ縮小しながらデコードする
+	ImagePath(std::path::PathBuf),
 }
 
 enum Job {
@@ -2044,6 +2048,61 @@ fn animate_picture(
 	});
 }
 
+//表示サイズへ縮小しながらデコードするローダー
+fn scaled_pixbuf_loader(
+	max_width: i32,
+	max_height: i32,
+) -> gdk_pixbuf::PixbufLoader {
+	use gdk_pixbuf::prelude::PixbufLoaderExt;
+	let loader = gdk_pixbuf::PixbufLoader::new();
+	loader.connect_size_prepared(move |loader, width, height| {
+		if width > max_width || height > max_height {
+			let ratio = f64::min(
+				max_width as f64 / width as f64,
+				max_height as f64 / height as f64,
+			);
+			loader.set_size(
+				((width as f64 * ratio) as i32).max(1),
+				((height as f64 * ratio) as i32).max(1),
+			);
+		}
+	});
+	loader
+}
+
+//静止画ファイルを少しずつ読んで、表示サイズへ縮小しながら
+//デコードする。原本(最大1GiB)を一気にメモリへ読まない
+fn decode_image_file_scaled(
+	path: &std::path::Path,
+	max_width: i32,
+	max_height: i32,
+) -> Option<gdk_pixbuf::Pixbuf> {
+	use gdk_pixbuf::prelude::PixbufLoaderExt;
+	use std::io::Read;
+	let mut file = std::fs::File::open(path).ok()?;
+	let loader = scaled_pixbuf_loader(max_width, max_height);
+	let mut buf = vec![0u8; 256 * 1024];
+	loop {
+		match file.read(&mut buf) {
+			Ok(0) => break,
+			Ok(count) => {
+				if loader.write(&buf[..count]).is_err() {
+					let _ = loader.close();
+					return None;
+				}
+			}
+			Err(_) => {
+				let _ = loader.close();
+				return None;
+			}
+		}
+	}
+	if loader.close().is_err() {
+		return None;
+	}
+	loader.pixbuf()
+}
+
 //キャッシュ済み原本を原寸でデコードする(ビュワー用)
 fn load_full_image(
 	file: &AttachFile,
@@ -2362,9 +2421,7 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 									if is_gif {
 										Some(FileImageData::GifPath(cache_path.clone()))
 									} else {
-										std::fs::read(&cache_path)
-											.ok()
-											.map(FileImageData::Bytes)
+										Some(FileImageData::ImagePath(cache_path.clone()))
 									}
 								}
 							};
@@ -3297,8 +3354,24 @@ fn video_frame_png_bytes(input: &str) -> Option<Vec<u8>> {
 
 //タイルプレビュー用の画像。画像ファイルそのものか、映像の先頭フレーム
 fn pending_preview_pixbuf(path: &std::path::Path, mimetype: &str) -> Option<gdk_pixbuf::Pixbuf> {
-	if mimetype.starts_with("image/") {
-		gdk_pixbuf::Pixbuf::from_file_at_scale(path, 256, 256, true).ok()
+	if mimetype == "image/gif" {
+		//GIFは全フレームを読まず、先頭フレームだけストリーミングで取る
+		let mut player = GifStreamPlayer::new(path.to_path_buf(), Some((256, 256)));
+		let mut frame = None;
+		for _ in 0..200 {
+			frame = player.tick();
+			if frame.is_some() || player.eof {
+				break;
+			}
+		}
+		if frame.is_none() && player.eof {
+			//静止GIF(1フレーム)は再生器から取れないので通常デコードへ
+			frame = decode_image_file_scaled(path, 256, 256);
+		}
+		frame
+	} else if mimetype.starts_with("image/") {
+		//原本を一気にメモリへ読まず、少しずつ読んで縮小デコードする
+		decode_image_file_scaled(path, 256, 256)
 	} else if mimetype.starts_with("video/") {
 		video_frame_pixbuf(path)
 	} else {
@@ -4864,25 +4937,22 @@ fn handle_job(app: &SharedApp, job: Job) {
 						}
 						(frame, Some(path))
 					}
+					Some(FileImageData::ImagePath(path)) => {
+						(
+							decode_image_file_scaled(
+								&path,
+								ATTACH_IMAGE_MAX_WIDTH,
+								ATTACH_IMAGE_MAX_HEIGHT,
+							),
+							None,
+						)
+					}
 					Some(FileImageData::Bytes(data)) => {
 						use gdk_pixbuf::prelude::PixbufLoaderExt;
-						let loader = gdk_pixbuf::PixbufLoader::new();
-						//大きい画像・GIFでも固まらないよう、プレビュー表示
-						//サイズへ縮小しながらデコードする
-						loader.connect_size_prepared(|loader, width, height| {
-							if width > ATTACH_IMAGE_MAX_WIDTH
-								|| height > ATTACH_IMAGE_MAX_HEIGHT
-							{
-								let ratio = f64::min(
-									ATTACH_IMAGE_MAX_WIDTH as f64 / width as f64,
-									ATTACH_IMAGE_MAX_HEIGHT as f64 / height as f64,
-								);
-								loader.set_size(
-									((width as f64 * ratio) as i32).max(1),
-									((height as f64 * ratio) as i32).max(1),
-								);
-							}
-						});
+						let loader = scaled_pixbuf_loader(
+							ATTACH_IMAGE_MAX_WIDTH,
+							ATTACH_IMAGE_MAX_HEIGHT,
+						);
 						let loaded = loader.write(&data).is_ok()
 							&& loader.close().is_ok();
 						if loaded {
