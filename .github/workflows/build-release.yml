@@ -1007,11 +1007,23 @@ jobs:
           else
             mingw32-make
           fi
+      - name: 成果物名にアーキテクチャを付ける (legacy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 同名のままだとリリースに集める時にWindows x86とx86_64が衝突する
+          cd legacy
+          for f in rumichat-legacy rumichat-legacy.exe; do
+            if [ -e "$f" ]; then
+              mv "$f" "rumichat-${{ matrix.name }}${f#rumichat-legacy}"
+            fi
+          done
+          ls -l rumichat-*
       - name: 成果物をアップロード (legacy)
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
-          path: legacy/rumichat-legacy*
+          path: legacy/rumichat-*
           if-no-files-found: error
           retention-days: 7
 
