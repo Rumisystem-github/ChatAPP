@@ -443,9 +443,9 @@ struct App {
 	profile_map: HashMap<i64, Profile>,
 	//左一覧再構築中のrow-selected再入を弾くためのフラグ(Appのborrow外で読める形)
 	left_rebuilding: Rc<Cell<bool>>,
-	//過去履歴を上へ挿入したときのスクロール位置保持用(旧upper, 旧value)。
-	//size-allocateで増えた分だけvalueをずらす。borrow外で読める形にする
-	pending_scroll_restore: Rc<Cell<Option<(f64, f64)>>>,
+	//過去履歴を上へ挿入したときのスクロール位置保持用。
+	//見えていた行(アンカー)と、その行の上端から表示上端までのずれ。
+	pending_scroll_anchor: Rc<RefCell<Option<(gtk::ListBoxRow, f64)>>>,
 	//一番下に張り付いているか。新規メッセージで自動スクロールする条件で、
 	//画像読み込み等でアイテムの高さが変わっても下端を保つために使う
 	stick_to_bottom: Rc<Cell<bool>>,
@@ -2868,7 +2868,7 @@ fn clear_message_list(app: &mut App) {
 	app.dummy_list.clear();
 	app.oldest_message_id = None;
 	app.no_older = false;
-	app.pending_scroll_restore.set(None);
+	*app.pending_scroll_anchor.borrow_mut() = None;
 }
 
 //履歴・単体取得のメッセージ1件を入れる。入れたらtrue
@@ -4837,11 +4837,20 @@ fn handle_job(app: &SharedApp, job: Job) {
 					if initial == false {
 						let mut borrowed = app.borrow_mut();
 						let adjustment = borrowed.msg_scroll.vadjustment();
-						//挿入でupperが変わるchangedが先に来るため、復元予約は挿入前に置く
-						borrowed.pending_scroll_restore.set(Some((
-							adjustment.upper(),
-							adjustment.value(),
-						)));
+						//今見えている先頭の行をアンカーとして覚える。upperの増分方式は
+						//割り当て確定のタイミングでずれるため、行そのものを基準にする
+						let value = adjustment.value();
+						let msg_list = borrowed.msg_list.clone();
+						let anchor = borrowed.rows.iter().find_map(|row| {
+							let (_, y) = row.row.translate_coordinates(&msg_list, 0.0, 0.0)?;
+							let height = row.row.height() as f64;
+							if y + height > value {
+								Some((row.row.clone(), y - value))
+							} else {
+								None
+							}
+						});
+						*borrowed.pending_scroll_anchor.borrow_mut() = anchor;
 						borrowed.inserting_older = true;
 					}
 					let mut received_count = 0;
@@ -4875,12 +4884,29 @@ fn handle_job(app: &SharedApp, job: Job) {
 						scroll_to_bottom(app);
 						flush_pending_event_list(app);
 					} else if inserted_count > 0 {
-						let pending = app.borrow().pending_scroll_restore.clone();
-						glib::idle_add_local_once(move || {
-							pending.set(None);
+						let app_anchor = app.clone();
+						let mut remain = 10;
+						glib::idle_add_local(move || {
+							let borrowed = app_anchor.borrow();
+							if let Some((row, offset)) =
+								borrowed.pending_scroll_anchor.borrow().as_ref()
+							{
+								if let Some((_, y)) =
+									row.translate_coordinates(&borrowed.msg_list, 0.0, 0.0)
+								{
+									borrowed.msg_scroll.vadjustment().set_value(y - offset);
+								}
+							}
+							remain -= 1;
+							if remain <= 0 {
+								*borrowed.pending_scroll_anchor.borrow_mut() = None;
+								glib::ControlFlow::Break
+							} else {
+								glib::ControlFlow::Continue
+							}
 						});
 					} else {
-						app.borrow().pending_scroll_restore.set(None);
+						*app.borrow().pending_scroll_anchor.borrow_mut() = None;
 					}
 				}
 				Err(detail) => {
@@ -6175,7 +6201,7 @@ fn build_ui_and_run(
 		editing_saved_draft: String::new(),
 		profile_map: HashMap::new(),
 		left_rebuilding: Rc::new(Cell::new(false)),
-		pending_scroll_restore: Rc::new(Cell::new(None)),
+		pending_scroll_anchor: Rc::new(RefCell::new(None)),
 		stick_to_bottom: Rc::new(Cell::new(true)),
 		inserting_older: false,
 		modal_depth: Rc::new(Cell::new(0)),
@@ -6274,15 +6300,11 @@ fn build_ui_and_run(
 	//見ている場所が飛ばないようにする
 	{
 		//size-allocateが無いため、vadjustmentのupper変化(changed)で拾う
-		let pending = app.borrow().pending_scroll_restore.clone();
 		let stick_to_bottom = app.borrow().stick_to_bottom.clone();
 		let app_stick = app.clone();
 		let adjustment = msg_scroll.vadjustment();
 		adjustment.connect_changed(move |adjustment| {
-			if let Some((old_upper, old_value)) = pending.get() {
-				//高さが確定するまで複数回changedが来るので、予約はidle解除まで残す
-				adjustment.set_value(old_value + (adjustment.upper() - old_upper));
-			} else if stick_to_bottom.get()
+			if stick_to_bottom.get()
 				&& app_stick.borrow().inserting_older == false
 			{
 				//一番下に張り付いている間は、画像読み込み等で
@@ -6302,7 +6324,8 @@ fn build_ui_and_run(
 			stick_to_bottom.set(
 				adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0,
 			);
-			if adjustment.value() < 80.0 {
+			//一番上まで来てからではなく、1画面分手前で先読みする
+			if adjustment.value() < adjustment.page_size() {
 				let should_load = {
 					let borrowed = app_scroll.borrow();
 					borrowed.loading == false
