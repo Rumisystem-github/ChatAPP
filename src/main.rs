@@ -6682,6 +6682,13 @@ fn main() {
 	let (splash, splash_progress) = splash_window();
 	splash.present();
 	splash_progress.set(0, 0.0, 0.0, "SQL読み込み");
+	//スプラッシュが出た直後は2秒ほど待つ
+	{
+		let deadline = std::time::Instant::now() + Duration::from_secs(2);
+		while std::time::Instant::now() < deadline {
+			glib::MainContext::default().iteration(true);
+		}
+	}
 	if let Some(error) = config_dir_error {
 		startup_dialog(
 			&format!(
@@ -6904,8 +6911,8 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 		 .splash-phase { background: #fff; border-radius: 3px; min-height: 10px; } \
 		 .splash-phase-done { background: #FED6E3; } \
 		 .splash-phase-current { background: #FED6E3; } \
-		 .splash-bar trough { background: rgba(255,255,255,0.35); border-radius: 3px; min-height: 8px; } \
-		 .splash-bar progress { background: #fff; border-radius: 3px; }",
+		 .splash-bar trough { background: #fff; border-radius: 3px; min-height: 8px; } \
+		 .splash-bar progress { background: #FED6E3; border-radius: 3px; }",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
