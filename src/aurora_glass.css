@@ -22,6 +22,7 @@ window {
 
 .plate {
 	/*背景の半透明+ぼかしはPlateウィジェットのsnapshotで描く*/
+	background-color: transparent;
 	border: 1px solid @plate_border;
 	border-radius: 5px;
 }
