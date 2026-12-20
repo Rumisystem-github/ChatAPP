@@ -5178,6 +5178,7 @@ fn bundled_font_dir(
 		.find(|dir| dir.join("UDEVGothic-Regular.ttf").is_file())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn xml_escape(text: &str) -> String {
 	text.replace('&', "&amp;")
 		.replace('<', "&lt;")
