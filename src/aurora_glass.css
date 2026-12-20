@@ -164,3 +164,12 @@ separator { background: @plate_border; }
 link { color: @link; }
 
 #theme-card-selected { border: 2px solid #333; }
+
+/*部屋一覧とチャットの間のPanedハンドルを目立たなくする*/
+paned > separator {
+	background: transparent;
+	border: none;
+	box-shadow: none;
+	min-width: 8px;
+	min-height: 8px;
+}
