@@ -6678,6 +6678,10 @@ fn main() {
 	}
 	setup_bundled_runtime(&config);
 	gtk::init().expect("GTK初期化に失敗");
+	//フェーズ:SQL読み込み、Vulkan初期化、アセット読み込み、データ取得、認証、サーバー接続
+	let (splash, splash_progress) = splash_window();
+	splash.present();
+	splash_progress.set(0, 0.0, 0.0, "SQL読み込み中...");
 	if let Some(error) = config_dir_error {
 		startup_dialog(
 			&format!(
@@ -6692,11 +6696,14 @@ fn main() {
 	//アプリ内SQLiteは設定ディレクトリに置く
 	//(Linux ~/.config/rumichat、macOS Library/Application Support/rumichat、
 	//Windows %APPDATA%\rumichat)
+	splash_progress.set(0, 0.5, 0.5, "SQL読み込み中...");
 	let db = std::sync::Arc::new(
 		db::Db::open(&config.config_dir.join("rumichat.db"))
 			.or_else(|| db::Db::open(std::path::Path::new(":memory:")))
 			.expect("SQLiteを開けない"),
 	);
+	splash_progress.set(1, 1.0, 1.0, "Vulkan初期化中...");
+	splash_progress.set(2, 0.0, 0.0, "アセット読み込み中...");
 	//TPM無し警告(初回のみ)
 	if net::tpm_device().is_none()
 		&& db.setting_get("no_tpm_warned").is_none()
@@ -6745,6 +6752,7 @@ fn main() {
 			}
 		}
 	}
+	splash_progress.set(4, 0.0, 0.0, "認証中...");
 	let seed = match net::token_load(&db, &config) {
 		Some(seed) => seed,
 		None => {
@@ -6781,8 +6789,7 @@ fn main() {
 	let auth = Auth { seed, fingerprint };
 
 	//待機表示しつつ認証確認とストリーミング接続
-	let wait_window = splash_window();
-	wait_window.present();
+	splash_progress.set(4, 0.5, 0.5, "認証中...");
 	pump_main_context();
 	//デバッグ用:スプラッシュを数秒見せる(メインコンテキストを回すのでGIFも回る)
 	{
@@ -6795,7 +6802,7 @@ fn main() {
 	{
 		Ok(root) => root,
 		Err(detail) => {
-			wait_window.destroy();
+			splash.destroy();
 			if startup_dialog(
 				&format!(
 					"アカウントの認証確認に失敗しました。TOKENが無効な可能性があります\n▼詳細\n{}",
@@ -6815,10 +6822,11 @@ fn main() {
 	let self_display_name = value_text(user_dict.get("NAME"))
 		.or_else(|| value_text(self_root.get("NAME")))
 		.unwrap_or_default();
+	splash_progress.set(5, 0.0, 0.0, "サーバー接続中...");
 	let first_stream = match net::stream_first_connect(&config, &auth) {
 		Ok(stream) => stream,
 		Err(detail) => {
-			wait_window.destroy();
+			splash.destroy();
 			if startup_dialog(
 				&format!("エラーが発生しました。\n▼詳細\n{}", detail),
 				Some("再試行"),
@@ -6828,14 +6836,43 @@ fn main() {
 			return;
 		}
 	};
-	wait_window.destroy();
+	splash_progress.set(6, 1.0, 1.0, "起動中...");
+	splash.destroy();
 
 	build_ui_and_run(config, db, auth, self_user_id, self_display_name, first_stream);
 }
 
-//起動時のスプラッシュ画面。背景はsplash画像、中央にloading.gifと文言。
-//ウィンドウ自体は透過させ、後ろと合成される
-fn splash_window() -> gtk::Window {
+//瑠海式進捗バー:フェーズ(ブロック、現在は点滅・完了は常時点灯)、
+//タスク(終わったタスク/全タスク)、プログレス(今のタスクの進捗)
+struct SplashProgress {
+	phase_block_list: Vec<gtk::Box>,
+	task_bar: gtk::ProgressBar,
+	progress_bar: gtk::ProgressBar,
+	label: gtk::Label,
+	current_phase: std::cell::Cell<usize>,
+}
+impl SplashProgress {
+	fn set(&self, phase: usize, task: f64, progress: f64, text: &str) {
+		self.current_phase.set(phase);
+		for (index, block) in self.phase_block_list.iter().enumerate() {
+			block.remove_css_class("splash-phase-done");
+			block.remove_css_class("splash-phase-current");
+			if index < phase {
+				block.add_css_class("splash-phase-done");
+			} else if index == phase {
+				block.add_css_class("splash-phase-current");
+			}
+		}
+		self.task_bar.set_fraction(task.clamp(0.0, 1.0));
+		self.progress_bar.set_fraction(progress.clamp(0.0, 1.0));
+		self.label.set_text(text);
+		pump_main_context();
+	}
+}
+
+//起動時のスプラッシュ画面。背景はsplash画像、中央にloading.gifと文言、
+//下に瑠海式進捗バー。ウィンドウ自体は透過させ、後ろと合成される
+fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 	let window = gtk::Window::new();
 	window.set_title(Some("チャットクライアント"));
 	window.set_default_size(512, 256);
@@ -6844,7 +6881,12 @@ fn splash_window() -> gtk::Window {
 	let css = gtk::CssProvider::new();
 	css.load_from_data(
 		".splash-window { background: transparent; } \
-		 .splash-text { color: #00695C; font-size: 14pt; font-weight: bold; }",
+		 .splash-text { color: #fff; font-size: 14pt; font-weight: bold; } \
+		 .splash-phase { background: rgba(255,255,255,0.35); border-radius: 3px; min-height: 10px; } \
+		 .splash-phase-done { background: #fff; } \
+		 .splash-phase-current { background: #FED6E3; } \
+		 .splash-bar trough { background: rgba(255,255,255,0.35); border-radius: 3px; min-height: 8px; } \
+		 .splash-bar progress { background: #fff; border-radius: 3px; }",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
@@ -6854,7 +6896,6 @@ fn splash_window() -> gtk::Window {
 		);
 	}
 	let overlay = gtk::Overlay::new();
-	//背景画像
 	let background_loader = gdk_pixbuf::PixbufLoader::new();
 	let _ = background_loader.write(include_bytes!("../asset/splash/supulash.png"));
 	let _ = background_loader.close();
@@ -6863,7 +6904,6 @@ fn splash_window() -> gtk::Window {
 		background.set_content_fit(gtk::ContentFit::Cover);
 		overlay.set_child(Some(&background));
 	}
-	//中央にloading.gifと「サーバー接続中...」
 	let center = gtk::Box::new(gtk::Orientation::Horizontal, 12);
 	center.set_halign(gtk::Align::Center);
 	center.set_valign(gtk::Align::Center);
@@ -6894,22 +6934,70 @@ fn splash_window() -> gtk::Window {
 			};
 			iter.advance(std::time::SystemTime::now());
 			if let Some(frame) = iter.pixbuf().scale_simple(
-			28,
-			28,
-			gdk_pixbuf::InterpType::Bilinear,
-		) {
-			loading.set_pixbuf(Some(&frame));
-		}
+				28,
+				28,
+				gdk_pixbuf::InterpType::Bilinear,
+			) {
+				loading.set_pixbuf(Some(&frame));
+			}
 			glib::ControlFlow::Continue
 		});
 	}
 	center.append(&loading);
-	let label = gtk::Label::new(Some("サーバー接続中..."));
+	let label = gtk::Label::new(Some("起動中..."));
 	label.add_css_class("splash-text");
 	center.append(&label);
 	overlay.add_overlay(&center);
+	//下に瑠海式進捗バー
+	let progress_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	progress_box.set_valign(gtk::Align::End);
+	progress_box.set_margin_start(16);
+	progress_box.set_margin_end(16);
+	progress_box.set_margin_bottom(16);
+	let phase_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+	let mut phase_block_list = Vec::new();
+	for _ in 0..6 {
+		let block = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+		block.add_css_class("splash-phase");
+		block.set_hexpand(true);
+		phase_box.append(&block);
+		phase_block_list.push(block);
+	}
+	progress_box.append(&phase_box);
+	let task_bar = gtk::ProgressBar::new();
+	task_bar.add_css_class("splash-bar");
+	progress_box.append(&task_bar);
+	let progress_bar = gtk::ProgressBar::new();
+	progress_bar.add_css_class("splash-bar");
+	progress_box.append(&progress_bar);
+	overlay.add_overlay(&progress_box);
 	window.set_child(Some(&overlay));
-	window
+	let progress = std::rc::Rc::new(SplashProgress {
+		phase_block_list,
+		task_bar,
+		progress_bar,
+		label,
+		current_phase: std::cell::Cell::new(0),
+	});
+	//現在フェーズの点滅
+	{
+		let progress_weak = std::rc::Rc::downgrade(&progress);
+		let mut lit = true;
+		glib::timeout_add_local(Duration::from_millis(400), move || {
+			let Some(progress) = progress_weak.upgrade() else {
+				return glib::ControlFlow::Break;
+			};
+			lit = !lit;
+			if let Some(block) = progress
+				.phase_block_list
+				.get(progress.current_phase.get())
+			{
+				block.set_opacity(if lit { 1.0 } else { 0.35 });
+			}
+			glib::ControlFlow::Continue
+		});
+	}
+	(window, progress)
 }
 
 fn build_ui_and_run(
