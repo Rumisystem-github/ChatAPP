@@ -6896,9 +6896,9 @@ impl SplashProgress {
 			(task.clamp(0.0, 1.0) * 100.0) as i32
 		));
 		self.progress_bar.set_fraction(progress.clamp(0.0, 1.0));
+		let _ = progress_name;
 		self.progress_label.set_text(&format!(
-			"{} {}%",
-			progress_name,
+			"{}%",
 			(progress.clamp(0.0, 1.0) * 100.0) as i32
 		));
 		self.label.set_text(text);
