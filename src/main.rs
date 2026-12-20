@@ -6905,6 +6905,7 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 	window.set_title(Some("チャットクライアント"));
 	window.set_default_size(512, 256);
 	window.set_resizable(false);
+	window.set_decorated(false);
 	window.add_css_class("splash-window");
 	let css = gtk::CssProvider::new();
 	css.load_from_data(
