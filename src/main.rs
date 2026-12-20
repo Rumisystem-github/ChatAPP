@@ -5,6 +5,7 @@
 //Windowsでダブルクリック起動したときにコンソール窓を出さない
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod db;
+mod plate;
 mod net;
 mod rsdf;
 
@@ -377,6 +378,8 @@ struct App {
 	settings: Settings,
 	font_family: String,
 	font_css: gtk::CssProvider,
+	theme_name: String,
+	theme_css: gtk::CssProvider,
 	auth: Auth,
 	window: gtk::Window,
 	group_bar: gtk::Box,
@@ -4720,6 +4723,7 @@ impl App {
 			"group-icon"
 		});
 		home_button.set_size_request(48, 48);
+		home_button.set_valign(gtk::Align::Center);
 		home_button.set_tooltip_text(Some("ホーム"));
 		let app_home = app.clone();
 		home_button.connect_clicked(move |_| {
@@ -4738,6 +4742,7 @@ impl App {
 				"group-icon"
 			});
 			button.set_size_request(48, 48);
+			button.set_valign(gtk::Align::Center);
 			let mut tooltip = group.name.clone();
 			if group.accepted == false {
 				tooltip.push_str("（承認待ち）");
@@ -4757,6 +4762,7 @@ impl App {
 		let plus_button = gtk::Button::with_label("+");
 		plus_button.set_widget_name("group-icon");
 		plus_button.set_size_request(48, 48);
+		plus_button.set_valign(gtk::Align::Center);
 		let app_plus = app.clone();
 		plus_button.connect_clicked(move |button| {
 			show_create_menu(&app_plus, button);
@@ -5632,6 +5638,179 @@ fn font_choice_list(app: &App) -> Vec<(String, String)> {
 	choice_list
 }
 
+//テーマ選択肢。(表示名, 値)。値は"AuroraGlass"か"system"かgtk.cssのパス。
+//Linuxのテーマフォルダ(~/.themes等)からgtk-4.0/gtk.cssを持つものを拾う
+fn theme_choice_list() -> Vec<(String, String)> {
+	let mut choice_list = vec![
+		("AuroraGlass".to_string(), "AuroraGlass".to_string()),
+		("システム".to_string(), "system".to_string()),
+	];
+	let mut dir_list: Vec<std::path::PathBuf> = Vec::new();
+	if let Some(home) = std::env::var_os("HOME") {
+		dir_list.push(std::path::PathBuf::from(&home).join(".themes"));
+		dir_list.push(
+			std::path::PathBuf::from(&home)
+				.join(".local")
+				.join("share")
+				.join("themes"),
+		);
+	}
+	if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+		for dir in std::env::split_paths(&data_dirs) {
+			dir_list.push(dir.join("themes"));
+		}
+	}
+	dir_list.push(std::path::PathBuf::from("/usr/share/themes"));
+	let mut theme_list: Vec<(String, String)> = Vec::new();
+	for dir in dir_list {
+		if let Ok(entry_list) = std::fs::read_dir(&dir) {
+			for entry in entry_list.flatten() {
+				let css_path = entry.path().join("gtk-4.0").join("gtk.css");
+				if css_path.is_file() {
+					if let Some(name) = entry.file_name().to_str() {
+						theme_list.push((
+							name.to_string(),
+							css_path.display().to_string(),
+						));
+					}
+				}
+			}
+		}
+	}
+	theme_list.sort();
+	theme_list.dedup_by(|a, b| a.0 == b.0);
+	choice_list.extend(theme_list);
+	choice_list
+}
+
+//テーマのプレビュー。枠内のミニチュアUIにだけそのテーマのCSSを適用する。
+//StyleContextへプロバイダを足す形なので、アプリ全体には影響しない
+fn theme_preview_widget(theme_value: &str) -> gtk::Widget {
+	let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	root.add_css_class("background");
+	root.set_size_request(192, 120);
+	root.set_margin_start(4);
+	root.set_margin_end(4);
+	root.set_margin_top(4);
+	root.set_margin_bottom(4);
+	//上バー
+	let top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+	for i in 0..4 {
+		let button = gtk::Button::with_label(["⌂", "る", "開", "+"][i]);
+		button.set_size_request(22, 22);
+		if i == 1 {
+			button.set_widget_name("group-icon-selected");
+		} else {
+			button.set_widget_name("group-icon");
+		}
+		top.append(&button);
+	}
+	root.append(&top);
+	let body = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+	body.set_vexpand(true);
+	//部屋一覧
+	let list = gtk::ListBox::new();
+	list.set_widget_name("left-list");
+	list.set_size_request(72, -1);
+	for name in ["# general", "# 開発", "# 雑談"] {
+		let row = gtk::ListBoxRow::new();
+		let label = gtk::Label::new(Some(name));
+		label.set_halign(gtk::Align::Start);
+		row.set_child(Some(&label));
+		list.append(&row);
+	}
+	list.select_row(list.row_at_index(1).as_ref());
+	body.append(&list);
+	//チャットと入力欄
+	let right = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	right.set_hexpand(true);
+	let title = gtk::Label::new(Some("# 開発"));
+	title.set_widget_name("chat-title");
+	title.set_halign(gtk::Align::Start);
+	right.append(&title);
+	for text in ["るみ: こんにちは", "藍: やっほー"] {
+		let label = gtk::Label::new(Some(text));
+		label.set_halign(gtk::Align::Start);
+		right.append(&label);
+	}
+	let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	spacer.set_vexpand(true);
+	right.append(&spacer);
+	let entry_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+	let entry = gtk::Entry::new();
+	entry.set_placeholder_text(Some("メッセージ"));
+	entry.set_hexpand(true);
+	entry_row.append(&entry);
+	entry_row.append(&gtk::Button::with_label("送信"));
+	right.append(&entry_row);
+	body.append(&right);
+	root.append(&body);
+	//枠内だけにテーマを適用する。まず現在のテーマの影響を消す
+	let reset = gtk::CssProvider::new();
+	reset.load_from_data(
+		"* { background-image: none; background-color: transparent; \
+		 color: #222; border: none; box-shadow: none; font-size: 10px; } \
+		 button { background-color: #eee; border: 1px solid #bbb; \
+		 border-radius: 4px; padding: 2px 6px; } \
+		 entry { background-color: #fff; border: 1px solid #bbb; \
+		 border-radius: 4px; padding: 2px 6px; } \
+		 list, row { background-color: transparent; } \
+		 row:selected { background-color: #3584e4; color: #fff; }",
+	);
+	apply_css_provider_recursive(&root.clone().upcast(), &reset);
+	if theme_value != "system" {
+		let provider = gtk::CssProvider::new();
+		if theme_value == "AuroraGlass" {
+			provider.load_from_data(include_str!("aurora_glass.css"));
+		} else {
+			provider.load_from_path(theme_value);
+		}
+		apply_css_provider_recursive(&root.clone().upcast(), &provider);
+	}
+	root.upcast()
+}
+
+fn apply_css_provider_recursive(widget: &gtk::Widget, provider: &gtk::CssProvider) {
+	widget
+		.style_context()
+		.add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+	for child in children_of(widget) {
+		apply_css_provider_recursive(&child, provider);
+	}
+}
+
+fn apply_theme(app: &SharedApp, theme_name: &str) {
+	let (css_provider, db) = {
+		let mut borrowed = app.borrow_mut();
+		borrowed.theme_name = theme_name.to_string();
+		(borrowed.theme_css.clone(), borrowed.db.clone())
+	};
+	match theme_name {
+		"AuroraGlass" => {
+			css_provider.load_from_data(include_str!("aurora_glass.css"));
+			plate::set_enabled(true);
+		}
+		"system" => {
+			css_provider.load_from_data("");
+			plate::set_enabled(false);
+		}
+		path => {
+			css_provider.load_from_path(path);
+			plate::set_enabled(false);
+		}
+	}
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
+			&css_provider,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+		);
+	}
+	let _ = db.setting_set("theme", theme_name);
+	//PLATEの描き直し
+	app.borrow().window.queue_draw();
+}
+
 fn apply_font(app: &SharedApp, font_family: &str) {
 	let (css_provider, db) = {
 		let mut borrowed = app.borrow_mut();
@@ -5742,6 +5921,43 @@ fn show_settings(app: &SharedApp) {
 	}
 	appearance_page.attach(&settings_row_label("フォント"), 0, 0, 1, 1);
 	appearance_page.attach(&font_dropdown, 1, 0, 1, 1);
+	let theme_choice_list = theme_choice_list();
+	//テーマは横スクロールのプレビューカードで選ぶ
+	let theme_scroll = gtk::ScrolledWindow::new();
+	theme_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+	theme_scroll.set_hexpand(true);
+	let theme_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+	theme_box.set_margin_start(4);
+	theme_box.set_margin_end(4);
+	theme_box.set_margin_top(4);
+	theme_box.set_margin_bottom(4);
+	let current_theme = app.borrow().theme_name.clone();
+	for (label, value) in &theme_choice_list {
+		let card_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+		card_box.append(&theme_preview_widget(value));
+		card_box.append(&gtk::Label::new(Some(label)));
+		let card = gtk::Button::new();
+		card.set_child(Some(&card_box));
+		if *value == current_theme {
+			card.set_widget_name("theme-card-selected");
+		}
+		let app_card = app.clone();
+		let value = value.clone();
+		let theme_box_weak = theme_box.downgrade();
+		card.connect_clicked(move |clicked| {
+			apply_theme(&app_card, &value);
+			if let Some(theme_box) = theme_box_weak.upgrade() {
+				for child in children_of(&theme_box) {
+					child.set_widget_name("");
+				}
+			}
+			clicked.set_widget_name("theme-card-selected");
+		});
+		theme_box.append(&card);
+	}
+	theme_scroll.set_child(Some(&theme_box));
+	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
+	appearance_page.attach(&theme_scroll, 1, 1, 1, 1);
 	notebook.append_page(
 		&appearance_page,
 		Some(&gtk::Label::new(Some("外観"))),
@@ -6319,29 +6535,8 @@ fn build_ui_and_run(
 	self_display_name: String,
 	first_stream: net::StreamKind,
 ) {
-	//CSS
+	//CSSはテーマ適用時に読み込む
 	let css = gtk::CssProvider::new();
-	css.load_from_data(
-		"\
-		#group-icon { border-radius: 999px; border: 2px solid transparent; background: #ADD8E6; color: #000; font-weight: bold; }\n\
-		#group-icon-selected { border-radius: 999px; border: 2px solid #333; background: #ADD8E6; color: #000; font-weight: bold; }\n\
-		#group-bar { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
-		#chat-title { font-weight: bold; font-size: 14pt; }\n\
-		#left-header { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
-		#left-list row:selected { background: #BFE3F2; color: #000; box-shadow: inset 4px 0 #1E88C7; }\n\
-		#left-list row:selected label { color: #000; font-weight: bold; }\n\
-		#message-row-editing { background: #FFF8DC; }\n\
-		#entry-scroll { border: 1px solid #B0B0B0; border-radius: 6px; background: #FFF; }\n\
-		#entry-placeholder { color: #888; }\n\
-		#pending-file-tile { border: 1px solid #B0B0B0; border-radius: 8px; background: #FAFAFA; padding: 4px; }\n\
-		#pending-file-name { font-size: 9pt; color: #555; }\n\
-		#pending-file-tile-image { border: 1px solid #B0B0B0; border-radius: 8px; padding: 4px; }\n\
-		#pending-file-name-row { background: #EEEEEE; border-radius: 4px; padding: 0 3px; }\n\
-		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); border-radius: 4px; padding: 0 3px; }\n\
-		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n\
-		#pending-file-preview-text { font-family: monospace; font-size: 7pt; color: #333; }\n\
-		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n",
-	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
 			&display,
@@ -6366,18 +6561,18 @@ fn build_ui_and_run(
 	window.set_child(Some(&vbox));
 
 	//上バー
-	let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+	let top_bar = plate::Plate::new(gtk::Orientation::Horizontal, 0);
 	top_bar.set_widget_name("group-bar");
 	let bar_scroll = gtk::ScrolledWindow::new();
 	bar_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	let group_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-	group_bar.set_margin_start(8);
-	group_bar.set_margin_end(8);
-	group_bar.set_margin_top(6);
-	group_bar.set_margin_bottom(6);
+	group_bar.set_margin_start(10);
+	group_bar.set_margin_end(10);
+	group_bar.set_margin_top(10);
+	group_bar.set_margin_bottom(10);
 	bar_scroll.set_child(Some(&group_bar));
-	pack_start(&top_bar, &bar_scroll, true, true, 0);
-	pack_start(&top_bar, 
+	pack_start(top_bar.upcast_ref::<gtk::Box>(), &bar_scroll, true, true, 0);
+	pack_start(top_bar.upcast_ref::<gtk::Box>(), 
 		&gtk::Separator::new(gtk::Orientation::Vertical),
 		false,
 		false,
@@ -6390,8 +6585,12 @@ fn build_ui_and_run(
 	pack_start(&self_box, &self_icon, false, false, 0);
 	pack_start(&self_box, &self_name, false, false, 0);
 	pack_start(&self_box, &settings_button, false, false, 0);
-	self_box.set_margin_end(8);
-	pack_start(&top_bar, &self_box, false, false, 0);
+	self_box.set_margin_end(10);
+	pack_start(top_bar.upcast_ref::<gtk::Box>(), &self_box, false, false, 0);
+	top_bar.set_margin_start(10);
+	top_bar.set_margin_end(10);
+	top_bar.set_margin_top(10);
+	top_bar.set_margin_bottom(5);
 	pack_start(&vbox, &top_bar, false, false, 0);
 
 	//下:左一覧+右ペイン
@@ -6399,24 +6598,28 @@ fn build_ui_and_run(
 	paned.set_position(280);
 	pack_start(&vbox, &paned, true, true, 0);
 
-	let left_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	let left_box = plate::Plate::new(gtk::Orientation::Vertical, 0);
 	let left_header_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	left_header_box.set_widget_name("left-header");
 	let left_header = gtk::Label::new(Some("ホーム"));
 	left_header.set_halign(gtk::Align::Start);
 	left_header.set_ellipsize(pango::EllipsizeMode::End);
-	left_header.set_margin_start(8);
+	left_header.set_margin_start(10);
 	let left_menu_button = gtk::Button::with_label("☰");
 	left_menu_button.set_tooltip_text(Some("グループメニュー"));
 	pack_start(&left_header_box, &left_header, true, true, 0);
 	pack_start(&left_header_box, &left_menu_button, false, false, 0);
-	pack_start(&left_box, &left_header_box, false, false, 0);
+	pack_start(left_box.upcast_ref::<gtk::Box>(), &left_header_box, false, false, 0);
 	let left_scroll = gtk::ScrolledWindow::new();
 	left_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 	let left_list = gtk::ListBox::new();
 	left_list.set_widget_name("left-list");
 	left_scroll.set_child(Some(&left_list));
-	pack_start(&left_box, &left_scroll, true, true, 0);
+	pack_start(left_box.upcast_ref::<gtk::Box>(), &left_scroll, true, true, 0);
+	left_box.set_margin_start(10);
+	left_box.set_margin_end(5);
+	left_box.set_margin_top(5);
+	left_box.set_margin_bottom(10);
 	paned.set_start_child(Some(&left_box));
 	paned.set_resize_start_child(false);
 	paned.set_shrink_start_child(false);
@@ -6450,9 +6653,9 @@ fn build_ui_and_run(
 	chat_title.set_valign(gtk::Align::Center);
 	chat_title.set_ellipsize(pango::EllipsizeMode::End);
 	chat_title.set_max_width_chars(24);
-	chat_title.set_margin_start(14);
-	chat_title.set_margin_top(6);
-	chat_title.set_margin_bottom(6);
+	chat_title.set_margin_start(10);
+	chat_title.set_margin_top(10);
+	chat_title.set_margin_bottom(10);
 	pack_start(&chat_header, &chat_title, false, false, 0);
 	//グループ部屋のときだけ部屋名の横にメンバーアイコンを並べる。
 	//人数が多いときは横スクロールで見る
@@ -6463,11 +6666,16 @@ fn build_ui_and_run(
 	let member_icon_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	member_icon_box.set_margin_top(4);
 	member_icon_box.set_margin_bottom(4);
-	member_icon_box.set_margin_end(8);
+	member_icon_box.set_margin_end(10);
 	member_icon_scroll.set_child(Some(&member_icon_box));
 	pack_start(&chat_header, &member_icon_scroll, true, true, 0);
-	pack_start(&chat_pane, &chat_header, false, false, 0);
-	pack_start(&chat_pane, 
+	let chat_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	chat_plate.set_margin_start(5);
+	chat_plate.set_margin_end(10);
+	chat_plate.set_margin_top(5);
+	chat_plate.set_margin_bottom(5);
+	pack_start(chat_plate.upcast_ref::<gtk::Box>(), &chat_header, false, false, 0);
+	pack_start(chat_plate.upcast_ref::<gtk::Box>(),
 		&gtk::Separator::new(gtk::Orientation::Horizontal),
 		false,
 		false,
@@ -6488,12 +6696,13 @@ fn build_ui_and_run(
 	scroll_bottom_button.set_margin_bottom(16);
 	scroll_bottom_button.set_visible(false);
 	msg_overlay.add_overlay(&scroll_bottom_button);
-	pack_start(&chat_pane, &msg_overlay, true, true, 0);
+	pack_start(chat_plate.upcast_ref::<gtk::Box>(), &msg_overlay, true, true, 0);
+	pack_start(&chat_pane, &chat_plate, true, true, 0);
 	let entry_hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-	entry_hbox.set_margin_start(8);
-	entry_hbox.set_margin_end(8);
-	entry_hbox.set_margin_top(6);
-	entry_hbox.set_margin_bottom(6);
+	entry_hbox.set_margin_start(10);
+	entry_hbox.set_margin_end(10);
+	entry_hbox.set_margin_top(10);
+	entry_hbox.set_margin_bottom(10);
 	let plus_button = gtk::Button::with_label("+");
 	//メイン入力欄はTextView。macOSのGTK4 quartz IMは確定時に
 	//commitがpreedit_changedより先に出るため、GtkText(Entry)経路だと
@@ -6534,16 +6743,22 @@ fn build_ui_and_run(
 	let pending_file_box = gtk::Grid::new();
 	pending_file_box.set_column_spacing(8);
 	pending_file_box.set_valign(gtk::Align::Start);
-	pending_file_box.set_margin_start(8);
-	pending_file_box.set_margin_end(8);
-	pending_file_box.set_margin_top(6);
+	pending_file_box.set_margin_start(10);
+	pending_file_box.set_margin_end(10);
+	pending_file_box.set_margin_top(10);
 	pending_file_box.set_margin_bottom(2);
 	let pending_file_bar = gtk::ScrolledWindow::new();
 	pending_file_bar.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	pending_file_bar.set_child(Some(&pending_file_box));
 	pending_file_bar.set_visible(false);
-	pack_start(&chat_pane, &pending_file_bar, false, false, 0);
-	pack_start(&chat_pane, &entry_hbox, false, false, 0);
+	let entry_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	entry_plate.set_margin_start(5);
+	entry_plate.set_margin_end(10);
+	entry_plate.set_margin_top(5);
+	entry_plate.set_margin_bottom(10);
+	pack_start(entry_plate.upcast_ref::<gtk::Box>(), &pending_file_bar, false, false, 0);
+	pack_start(entry_plate.upcast_ref::<gtk::Box>(), &entry_hbox, false, false, 0);
+	pack_start(&chat_pane, &entry_plate, false, false, 0);
 	right_stack.add_named(&chat_pane, Some("chat"));
 	right_stack.set_visible_child_name("home");
 	paned.set_end_child(Some(&right_stack));
@@ -6561,6 +6776,10 @@ fn build_ui_and_run(
 			.setting_get("font_family")
 			.unwrap_or_else(|| "UDEV Gothic".to_string()),
 		font_css: gtk::CssProvider::new(),
+		theme_name: db
+			.setting_get("theme")
+			.unwrap_or_else(|| "AuroraGlass".to_string()),
+		theme_css: gtk::CssProvider::new(),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
@@ -6905,6 +7124,8 @@ fn build_ui_and_run(
 	{
 		let font_family = app.borrow().font_family.clone();
 		apply_font(&app, &font_family);
+		let theme_name = app.borrow().theme_name.clone();
+		apply_theme(&app, &theme_name);
 	}
 	window.present();
 	app.borrow().rebuild_member_icons();
