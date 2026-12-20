@@ -6690,6 +6690,7 @@ fn main() {
 		}
 	}
 	splash_progress.progress_box.set_visible(true);
+	splash_progress.center.set_visible(true);
 	if let Some(error) = config_dir_error {
 		startup_dialog(
 			&format!(
@@ -6868,6 +6869,7 @@ fn main() {
 //瑠海式進捗バー:フェーズ(ブロック、現在は点滅・完了は常時点灯)、
 //タスク(終わったタスク/全タスク)、プログレス(今のタスクの進捗)
 struct SplashProgress {
+	center: gtk::Box,
 	progress_box: gtk::Box,
 	phase_block_list: Vec<gtk::Box>,
 	task_bar: gtk::ProgressBar,
@@ -7032,7 +7034,9 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 	overlay.add_overlay(&progress_box);
 	window.set_child(Some(&overlay));
 	progress_box.set_visible(false);
+	center.set_visible(false);
 	let progress = std::rc::Rc::new(SplashProgress {
+		center,
 		progress_box,
 		phase_block_list,
 		task_bar,
