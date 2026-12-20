@@ -5696,7 +5696,7 @@ fn theme_choice_list() -> Vec<(String, String)> {
 
 //テーマのプレビュー。枠内のミニチュアUIにだけそのテーマのCSSを適用する。
 //StyleContextへプロバイダを足す形なので、アプリ全体には影響しない
-fn theme_preview_widget(theme_value: &str) -> gtk::Widget {
+fn theme_preview_widget(theme_value: &str, background_css: &str) -> gtk::Widget {
 	let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
 	root.add_css_class("background");
 	root.set_size_request(192, 120);
@@ -5769,6 +5769,15 @@ fn theme_preview_widget(theme_value: &str) -> gtk::Widget {
 		 row:selected { background-color: #3584e4; color: #fff; }",
 	);
 	apply_css_provider_recursive(&root.clone().upcast(), &reset);
+	//サムネの背景は今設定してる背景にする
+	if background_css.is_empty() == false {
+		let background_provider = gtk::CssProvider::new();
+		background_provider.load_from_data(background_css);
+		root.style_context().add_provider(
+			&background_provider,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 3,
+		);
+	}
 	if theme_value != "system" {
 		let provider = gtk::CssProvider::new();
 		if theme_value == "AuroraGlass" {
@@ -5863,6 +5872,31 @@ fn color_to_hex(color: gdk::RGBA) -> String {
 	)
 }
 
+//背景設定のCSS。selectorはwindowか.background(テーマサムネ用)
+fn background_css_text(db: &db::Db, selector: &str) -> String {
+	let kind = db
+		.setting_get("background_type")
+		.unwrap_or_else(|| "default".to_string());
+	let color1 = db
+		.setting_get("background_color1")
+		.unwrap_or_else(|| "#FED6E3".to_string());
+	let color2 = db
+		.setting_get("background_color2")
+		.unwrap_or_else(|| "#A8EDEA".to_string());
+	let image = db.setting_get("background_image").unwrap_or_default();
+	match kind.as_str() {
+		"solid" => format!("{selector} {{ background: {color1}; }}"),
+		"gradient" => format!(
+			"{selector} {{ background: linear-gradient(135deg, {color1}, {color2}); }}"
+		),
+		"image" if image.is_empty() == false => format!(
+			"{selector} {{ background-image: url(\"file://{image}\"); \
+			 background-size: cover; background-position: center; }}"
+		),
+		_ => String::new(),
+	}
+}
+
 //背景設定を適用する。種類はdefault/solid/gradient/image
 fn apply_background(app: &SharedApp) {
 	let (css_provider, db) = {
@@ -5879,33 +5913,18 @@ fn apply_background(app: &SharedApp) {
 		.setting_get("background_color2")
 		.unwrap_or_else(|| "#A8EDEA".to_string());
 	let image = db.setting_get("background_image").unwrap_or_default();
-	let css = match kind.as_str() {
-		"solid" => {
-			plate::set_background_solid(parse_hex_color(&color1));
-			format!("window {{ background: {color1}; }}")
-		}
-		"gradient" => {
-			plate::set_background_gradient(
-				parse_hex_color(&color1),
-				parse_hex_color(&color2),
-			);
-			format!(
-				"window {{ background: linear-gradient(135deg, {color1}, {color2}); }}"
-			)
-		}
+	match kind.as_str() {
+		"solid" => plate::set_background_solid(parse_hex_color(&color1)),
+		"gradient" => plate::set_background_gradient(
+			parse_hex_color(&color1),
+			parse_hex_color(&color2),
+		),
 		"image" if image.is_empty() == false => {
-			plate::set_background_image(Some(std::path::Path::new(&image)));
-			format!(
-				"window {{ background-image: url(\"file://{image}\"); \
-				 background-size: cover; background-position: center; }}"
-			)
+			plate::set_background_image(Some(std::path::Path::new(&image)))
 		}
-		_ => {
-			plate::set_background_image(None);
-			String::new()
-		}
-	};
-	css_provider.load_from_data(&css);
+		_ => plate::set_background_image(None),
+	}
+	css_provider.load_from_data(&background_css_text(&db, "window"));
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
 			&display,
@@ -6039,7 +6058,10 @@ fn show_settings(app: &SharedApp) {
 	let current_theme = app.borrow().theme_name.clone();
 	for (label, value) in &theme_choice_list {
 		let card_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-		card_box.append(&theme_preview_widget(value));
+		card_box.append(&theme_preview_widget(
+			value,
+			&background_css_text(&app.borrow().db, ".background"),
+		));
 		card_box.append(&gtk::Label::new(Some(label)));
 		let card = gtk::Button::new();
 		card.set_child(Some(&card_box));
