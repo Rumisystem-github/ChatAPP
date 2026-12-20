@@ -220,14 +220,14 @@ mod imp {
 				&graphene::Point::new(0.0, 0.0),
 				&graphene::Point::new(width, height),
 				&[
-					gsk::ColorStop::new(0.0, gdk::RGBA::new(1.0, 1.0, 1.0, 0.55)),
+					gsk::ColorStop::new(0.0, gdk::RGBA::new(0.83, 1.0, 0.99, 0.75)),
 					gsk::ColorStop::new(
 						0.5,
-						gdk::RGBA::new(0.66, 0.93, 0.92, 0.28),
+						gdk::RGBA::new(1.0, 1.0, 1.0, 0.65),
 					),
 					gsk::ColorStop::new(
 						1.0,
-						gdk::RGBA::new(1.0, 0.84, 0.89, 0.28),
+						gdk::RGBA::new(1.0, 0.93, 0.95, 0.75),
 					),
 				],
 			);
