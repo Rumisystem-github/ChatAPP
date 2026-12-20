@@ -2035,6 +2035,32 @@ impl Drop for GifStreamPlayer {
 	}
 }
 
+//スクロール領域の表示範囲に入っているか。is_mappedだけでは
+//表示範囲外の行もmappedのままなので、履歴にGIFが溜まると
+//見えていない分までデコードし続けてしまう
+fn picture_in_viewport(picture: &gtk::Picture) -> bool {
+	if picture.is_mapped() == false {
+		return false;
+	}
+	let mut parent = picture.parent();
+	while let Some(widget) = parent {
+		if let Ok(scroll) = widget.clone().downcast::<gtk::ScrolledWindow>() {
+			let bounds = match picture.compute_bounds(&scroll) {
+				Some(bounds) => bounds,
+				None => return false,
+			};
+			//boundsはスクロール領域から見た座標(表示範囲が原点)なので、
+			//領域の大きさと重なっているかで判定する
+			return bounds.x() + bounds.width() > 0.0
+				&& bounds.x() < scroll.width() as f32
+				&& bounds.y() + bounds.height() > 0.0
+				&& bounds.y() < scroll.height() as f32;
+		}
+		parent = widget.parent();
+	}
+	true
+}
+
 //PictureへGIFをストリーミング再生する。ウィジェットが消えたら止まる
 fn animate_picture(
 	picture: &gtk::Picture,
@@ -2053,7 +2079,7 @@ fn animate_picture(
 			None => return glib::ControlFlow::Break,
 		};
 		//画面外のGIFはデコードしない(遷移や履歴で溜まると重くなる)
-		if picture.is_mapped() {
+		if picture_in_viewport(&picture) {
 			if let Some(frame) = player.borrow_mut().tick() {
 				picture.set_pixbuf(Some(&frame));
 			}
