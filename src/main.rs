@@ -3207,6 +3207,17 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 		borrowed.rebuild_left_list();
 		borrowed.rebuild_member_icons();
 	}
+	//最後に開いていた部屋/DMを記録する
+	{
+		let borrowed = app.borrow();
+		if borrowed.current_is_home {
+			borrowed.db.history_dm_set(room_id);
+		} else {
+			borrowed
+				.db
+				.history_group_set(borrowed.current_group_id, room_id);
+		}
+	}
 	load_history(app, true);
 }
 
@@ -4776,6 +4787,24 @@ fn handle_job(app: &SharedApp, job: Job) {
 					}
 				}
 				borrowed.rebuild_left_list();
+				//ホームで最後に開いていたDMを開く
+				let restore = if borrowed.current_is_home
+					&& borrowed.current_room_id.is_none()
+				{
+					borrowed.db.history_dm_get().and_then(|room_id| {
+						borrowed
+							.dm_list_data
+							.iter()
+							.find(|dm| dm.room_id == room_id)
+							.map(|dm| (dm.room_id, borrowed.display_name(dm.user_id)))
+					})
+				} else {
+					None
+				};
+				drop(borrowed);
+				if let Some((room_id, title)) = restore {
+					open_room(app, room_id, &title);
+				}
 			}
 			Err(detail) => show_error(&app.borrow(), &detail),
 		},
@@ -4823,6 +4852,25 @@ fn handle_job(app: &SharedApp, job: Job) {
 					}
 				}
 				borrowed.rebuild_left_list();
+				//このグループで最後に開いていた部屋を開く
+				let restore = if borrowed.current_room_id.is_none() {
+					borrowed
+						.db
+						.history_group_get(group_id)
+						.and_then(|room_id| {
+							borrowed
+								.room_list_data
+								.iter()
+								.find(|room| room.id == room_id)
+								.map(|room| (room.id, room.name.clone()))
+						})
+				} else {
+					None
+				};
+				drop(borrowed);
+				if let Some((room_id, title)) = restore {
+					open_room(app, room_id, &title);
+				}
 			}
 			Err(detail) => show_error(&app.borrow(), &detail),
 		},
