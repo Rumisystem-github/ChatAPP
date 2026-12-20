@@ -226,6 +226,12 @@ fn newline_key_from_index(index: u32) -> NewlineKey {
 	}
 }
 
+enum FileImageData {
+	Bytes(Vec<u8>),
+	//GIFは一気にメモリへ読まず、ファイルからストリーミング再生する
+	GifPath(std::path::PathBuf),
+}
+
 enum Job {
 	DmList(ApiResult),
 	GroupList(ApiResult),
@@ -235,7 +241,7 @@ enum Job {
 	MessageDetail(i64, ApiResult),
 	Send(i64, Vec<std::path::PathBuf>, ApiResult),
 	UploadProgress(i64, u64, u64),
-	FileImage(i64, Option<Vec<u8>>),
+	FileImage(i64, Option<FileImageData>),
 	FileHead(i64, Option<Vec<u8>>),
 	Edit(i64, i64, String, String, ApiResult),
 	Delete(ApiResult),
@@ -369,7 +375,7 @@ struct App {
 	//添付画像のキャッシュ(ファイルID→Pixbuf。失敗はNoneで覚えて再取得しない)
 	file_image_cache: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
 	//GIF等のアニメーション(静止画は入れない)
-	file_animation_cache: HashMap<i64, gdk_pixbuf::PixbufAnimation>,
+	file_animation_cache: HashMap<i64, std::path::PathBuf>,
 	file_image_fetching: HashSet<i64>,
 	//添付ファイル先頭バイトのキャッシュ(バイナリ16進数プレビュー用)
 	file_head_cache: HashMap<i64, Option<Vec<u8>>>,
@@ -1687,51 +1693,171 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 //画像ビュワー。マウスドラッグで移動、ホイールで拡大縮小、
 //ダブルクリックでフィット表示へ戻す
 //Pictureへアニメーション(GIF等)を再生する。ウィジェットが消えたら止まる
+//GIFをファイルから少しずつ読んで再生する。一気にメモリへ読まない
+struct GifStreamPlayer {
+	path: std::path::PathBuf,
+	max_size: Option<(i32, i32)>,
+	loader: gdk_pixbuf::PixbufLoader,
+	iter: Option<gdk_pixbuf::PixbufAnimationIter>,
+	file: Option<std::fs::File>,
+	eof: bool,
+	last_frame_at: std::time::Instant,
+}
+
+impl GifStreamPlayer {
+	fn new(path: std::path::PathBuf, max_size: Option<(i32, i32)>) -> GifStreamPlayer {
+		let mut player = GifStreamPlayer {
+			path,
+			max_size,
+			loader: gdk_pixbuf::PixbufLoader::new(),
+			iter: None,
+			file: None,
+			eof: false,
+			last_frame_at: std::time::Instant::now(),
+		};
+		player.restart();
+		player
+	}
+
+	fn restart(&mut self) {
+		use gdk_pixbuf::prelude::PixbufLoaderExt;
+		self.loader = gdk_pixbuf::PixbufLoader::new();
+		if let Some((max_width, max_height)) = self.max_size {
+			self.loader
+				.connect_size_prepared(move |loader, width, height| {
+					if width > max_width || height > max_height {
+						let ratio = f64::min(
+							max_width as f64 / width as f64,
+							max_height as f64 / height as f64,
+						);
+						loader.set_size(
+							((width as f64 * ratio) as i32).max(1),
+							((height as f64 * ratio) as i32).max(1),
+						);
+					}
+				});
+		}
+		self.iter = None;
+		self.file = std::fs::File::open(&self.path).ok();
+		self.eof = self.file.is_none();
+		self.last_frame_at = std::time::Instant::now();
+	}
+
+	//少し読んで進め、表示すべきフレームがあれば返す
+	fn tick(&mut self) -> Option<gdk_pixbuf::Pixbuf> {
+		use gdk_pixbuf::prelude::{PixbufAnimationExt, PixbufLoaderExt};
+		use std::io::Read;
+		if self.eof == false {
+			if let Some(file) = &mut self.file {
+				let mut buf = vec![0u8; 256 * 1024];
+				match file.read(&mut buf) {
+					Ok(0) => {
+						self.eof = true;
+						let _ = self.loader.close();
+					}
+					Ok(count) => {
+						if self.loader.write(&buf[..count]).is_err() {
+							self.eof = true;
+						}
+					}
+					Err(_) => self.eof = true,
+				}
+			}
+		}
+		if self.iter.is_none() {
+			if let Some(animation) = self.loader.animation() {
+				if animation.is_static_image() == false {
+					self.iter =
+						Some(animation.iter(Some(std::time::SystemTime::now())));
+					self.last_frame_at = std::time::Instant::now();
+					return self.iter.as_ref().map(|iter| iter.pixbuf());
+				}
+			}
+			return None;
+		}
+		let iter = self.iter.as_ref()?;
+		if iter.advance(std::time::SystemTime::now()) {
+			self.last_frame_at = std::time::Instant::now();
+			return Some(iter.pixbuf());
+		}
+		//読み終わって最後のフレームの表示時間が過ぎたら最初へ戻る
+		if self.eof {
+			let delay = iter
+				.delay_time()
+				.unwrap_or(Duration::from_millis(100));
+			if self.last_frame_at.elapsed() >= delay {
+				self.restart();
+			}
+		}
+		None
+	}
+}
+
+//PictureへGIFをストリーミング再生する。ウィジェットが消えたら止まる
 fn animate_picture(
 	picture: &gtk::Picture,
-	animation: &gdk_pixbuf::PixbufAnimation,
+	path: &std::path::Path,
 	max_width: i32,
 	max_height: i32,
 ) {
-	let iter = Rc::new(RefCell::new(
-		animation.iter(Some(std::time::SystemTime::now())),
-	));
+	let player = Rc::new(RefCell::new(GifStreamPlayer::new(
+		path.to_path_buf(),
+		Some((max_width, max_height)),
+	)));
 	let picture_weak = picture.downgrade();
 	glib::timeout_add_local(Duration::from_millis(33), move || {
 		let picture = match picture_weak.upgrade() {
 			Some(picture) => picture,
 			None => return glib::ControlFlow::Break,
 		};
-		let frame = {
-			let iter = iter.borrow();
-			iter.advance(std::time::SystemTime::now());
-			iter.pixbuf()
-		};
-		let scaled = if frame.width() > max_width || frame.height() > max_height {
-			let ratio = f64::min(
-				max_width as f64 / frame.width() as f64,
-				max_height as f64 / frame.height() as f64,
-			);
-			frame
-				.scale_simple(
-					((frame.width() as f64 * ratio) as i32).max(1),
-					((frame.height() as f64 * ratio) as i32).max(1),
-					gdk_pixbuf::InterpType::Bilinear,
-				)
-				.unwrap_or(frame)
-		} else {
-			frame
-		};
-		picture.set_pixbuf(Some(&scaled));
+		if let Some(frame) = player.borrow_mut().tick() {
+			picture.set_pixbuf(Some(&frame));
+		}
 		glib::ControlFlow::Continue
 	});
+}
+
+//キャッシュ済み原本を原寸でデコードする(ビュワー用)
+fn load_full_image(
+	file: &AttachFile,
+) -> Option<(gdk_pixbuf::Pixbuf, Option<std::path::PathBuf>)> {
+	use gdk_pixbuf::prelude::PixbufLoaderExt;
+	use std::io::Read;
+	let path = viewer_temp_path(file);
+	let mut file_handle = std::fs::File::open(&path).ok()?;
+	let mut header = [0u8; 6];
+	let header_len = file_handle.read(&mut header).ok()?;
+	let is_gif = header_len >= 4 && &header[..4] == b"GIF8";
+	//先頭フレームだけ少しずつ読んで取り出す
+	let loader = gdk_pixbuf::PixbufLoader::new();
+	let _ = loader.write(&header[..header_len]);
+	let mut buf = vec![0u8; 256 * 1024];
+	loop {
+		if let Some(pixbuf) = loader.pixbuf() {
+			return Some((pixbuf, if is_gif { Some(path) } else { None }));
+		}
+		match file_handle.read(&mut buf) {
+			Ok(0) => {
+				let _ = loader.close();
+				return loader
+					.pixbuf()
+					.map(|pixbuf| (pixbuf, if is_gif { Some(path) } else { None }));
+			}
+			Ok(count) => {
+				if loader.write(&buf[..count]).is_err() {
+					return None;
+				}
+			}
+			Err(_) => return None,
+		}
+	}
 }
 
 fn open_image_viewer(
 	app: &SharedApp,
 	file: &AttachFile,
 	pixbuf: &gdk_pixbuf::Pixbuf,
-	animation: Option<gdk_pixbuf::PixbufAnimation>,
+	animation: Option<std::path::PathBuf>,
 ) {
 	#[derive(Clone, Copy)]
 	struct ViewState {
@@ -1752,12 +1878,10 @@ fn open_image_viewer(
 	area.set_hexpand(true);
 	area.set_vexpand(true);
 
-	//GIF等は現在フレームを差し替えながら描く
+	//GIFはファイルからストリーミング再生し、現在フレームを差し替えながら描く
 	let current_frame = Rc::new(RefCell::new(pixbuf.clone()));
-	if let Some(animation) = &animation {
-			let iter = Rc::new(RefCell::new(
-			animation.iter(Some(std::time::SystemTime::now())),
-		));
+	if let Some(path) = &animation {
+		let player = Rc::new(RefCell::new(GifStreamPlayer::new(path.clone(), None)));
 		let frame_tick = current_frame.clone();
 		let area_weak = area.downgrade();
 		glib::timeout_add_local(Duration::from_millis(33), move || {
@@ -1765,12 +1889,10 @@ fn open_image_viewer(
 				Some(area) => area,
 				None => return glib::ControlFlow::Break,
 			};
-			{
-				let iter = iter.borrow();
-				iter.advance(std::time::SystemTime::now());
-				*frame_tick.borrow_mut() = iter.pixbuf();
+			if let Some(frame) = player.borrow_mut().tick() {
+				*frame_tick.borrow_mut() = frame;
+				area.queue_draw();
 			}
-			area.queue_draw();
 			glib::ControlFlow::Continue
 		});
 	}
@@ -1896,13 +2018,15 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 						let url = file.url.clone();
 						let cache_path = viewer_temp_path(file);
 						std::thread::spawn(move || {
-							let data = if is_video {
+							let data: Option<FileImageData> = if is_video {
 								//サムネPNGをキャッシュし、次回はffmpegもダウンロードもしない
 								let thumb_path = net::cache_dir()
 									.join("thumb")
 									.join(format!("file-{}.png", file_id));
 								match std::fs::read(&thumb_path) {
-									Ok(data) if data.is_empty() == false => Some(data),
+									Ok(data) if data.is_empty() == false => {
+										Some(FileImageData::Bytes(data))
+									}
 									_ => {
 										//サムネのためだけに動画全体(最大1GiB)を落とさない。
 										//本体がキャッシュにあればそれを使い、無ければ
@@ -1956,33 +2080,51 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 										if let Some(frame) = &frame {
 											write_cache_file(&thumb_path, frame);
 										}
-										frame
+										frame.map(FileImageData::Bytes)
 									}
 								}
 							} else {
 								//添付画像もキャッシュし、次回はダウンロードしない。
 								//16MiBを超える画像・GIFもプレビューできるよう、
-								//上限なしのストリーミングでキャッシュへ落とす
-								match std::fs::read(&cache_path) {
-									Ok(data) if data.is_empty() == false => Some(data),
-									_ => {
-										if let Some(dir) = cache_path.parent() {
-											let _ = std::fs::create_dir_all(dir);
-										}
-										let part_path = unique_temp_path(&cache_path);
-										let downloaded = net::http_download_url_to_file(
-											&url,
-											&part_path,
-											&|_, _| {},
-										);
-										if downloaded
-											&& std::fs::rename(&part_path, &cache_path).is_ok()
-										{
-											std::fs::read(&cache_path).ok()
-										} else {
-											let _ = std::fs::remove_file(&part_path);
-											None
-										}
+								//上限なしのストリーミングでキャッシュへ落とす。
+								//GIFは一気にメモリへ読まずパスだけ返す
+								let cached = std::fs::metadata(&cache_path)
+									.map(|metadata| metadata.len() > 0)
+									.unwrap_or(false);
+								let ready = if cached {
+									true
+								} else {
+									if let Some(dir) = cache_path.parent() {
+										let _ = std::fs::create_dir_all(dir);
+									}
+									let part_path = unique_temp_path(&cache_path);
+									let downloaded = net::http_download_url_to_file(
+										&url,
+										&part_path,
+										&|_, _| {},
+									);
+									let ok = downloaded
+										&& std::fs::rename(&part_path, &cache_path).is_ok();
+									if ok == false {
+										let _ = std::fs::remove_file(&part_path);
+									}
+									ok
+								};
+								if ready == false {
+									None
+								} else {
+									use std::io::Read;
+									let mut header = [0u8; 4];
+									let is_gif = std::fs::File::open(&cache_path)
+										.and_then(|mut file| file.read(&mut header))
+										.map(|count| count >= 4 && &header == b"GIF8")
+										.unwrap_or(false);
+									if is_gif {
+										Some(FileImageData::GifPath(cache_path.clone()))
+									} else {
+										std::fs::read(&cache_path)
+											.ok()
+											.map(FileImageData::Bytes)
 									}
 								}
 							};
@@ -2028,11 +2170,15 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 					if is_video {
 						open_video_viewer(&app_viewer, &file_viewer);
 					} else {
+						//プレビューは縮小済みなので、ビュワーはキャッシュから原寸で読む
+						let (full_pixbuf, full_animation) =
+							load_full_image(&file_viewer)
+								.unwrap_or_else(|| (pixbuf_viewer.clone(), animation.clone()));
 						open_image_viewer(
 							&app_viewer,
 							&file_viewer,
-							&pixbuf_viewer,
-							animation.clone(),
+							&full_pixbuf,
+							full_animation,
 						);
 					}
 				});
@@ -3091,14 +3237,9 @@ fn build_pending_file_tile(app: &SharedApp, index: usize, path: &std::path::Path
 		image.set_size_request(PENDING_TILE_SIZE - 12, 64);
 		image.set_halign(gtk::Align::Center);
 		image.set_valign(gtk::Align::Center);
-		//GIF等は添付時プレビューでも再生する
+		//GIFは添付時プレビューでもストリーミング再生する
 		if mimetype == "image/gif" {
-			use gdk_pixbuf::prelude::PixbufAnimationExt;
-			if let Ok(animation) = gdk_pixbuf::PixbufAnimation::from_file(path) {
-				if animation.is_static_image() == false {
-					animate_picture(&image, &animation, PENDING_TILE_SIZE - 12, 64);
-				}
-			}
+			animate_picture(&image, path, PENDING_TILE_SIZE - 12, 64);
 		}
 		pack_start(&content, &image, true, true, 0);
 	} else {
@@ -4463,20 +4604,44 @@ fn handle_job(app: &SharedApp, job: Job) {
 				let mut borrowed = app.borrow_mut();
 				borrowed.file_image_fetching.remove(&file_id);
 				let (pixbuf, animation) = match data {
-					Some(data) => {
-						use gdk_pixbuf::prelude::{
-							PixbufAnimationExt, PixbufLoaderExt,
-						};
+					Some(FileImageData::GifPath(path)) => {
+						//先頭フレームだけストリーミングで取り出し、再生はパスで
+						let mut player = GifStreamPlayer::new(
+							path.clone(),
+							Some((ATTACH_IMAGE_MAX_WIDTH, ATTACH_IMAGE_MAX_HEIGHT)),
+						);
+						let mut frame = None;
+						for _ in 0..200 {
+							frame = player.tick();
+							if frame.is_some() {
+								break;
+							}
+						}
+						(frame, Some(path))
+					}
+					Some(FileImageData::Bytes(data)) => {
+						use gdk_pixbuf::prelude::PixbufLoaderExt;
 						let loader = gdk_pixbuf::PixbufLoader::new();
+						//大きい画像・GIFでも固まらないよう、プレビュー表示
+						//サイズへ縮小しながらデコードする
+						loader.connect_size_prepared(|loader, width, height| {
+							if width > ATTACH_IMAGE_MAX_WIDTH
+								|| height > ATTACH_IMAGE_MAX_HEIGHT
+							{
+								let ratio = f64::min(
+									ATTACH_IMAGE_MAX_WIDTH as f64 / width as f64,
+									ATTACH_IMAGE_MAX_HEIGHT as f64 / height as f64,
+								);
+								loader.set_size(
+									((width as f64 * ratio) as i32).max(1),
+									((height as f64 * ratio) as i32).max(1),
+								);
+							}
+						});
 						let loaded = loader.write(&data).is_ok()
 							&& loader.close().is_ok();
 						if loaded {
-							let animation = loader
-								.animation()
-								.filter(|animation| {
-									animation.is_static_image() == false
-								});
-							(loader.pixbuf(), animation)
+							(loader.pixbuf(), None)
 						} else {
 							(None, None)
 						}
