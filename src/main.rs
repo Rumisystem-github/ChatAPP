@@ -7181,14 +7181,33 @@ fn center_splash_linux(window: &gtk::Window) {
 		let xid = gdk_x11_surface_get_xid(surface.as_ptr() as *mut _);
 		let display = XOpenDisplay(std::ptr::null());
 		if display.is_null() == false && xid != 0 {
-			let screen = XDefaultScreen(display);
-			let width = XDisplayWidth(display, screen);
-			let height = XDisplayHeight(display, screen);
+			//全ディスプレイ合計ではなく、プライマリ(先頭)モニタの中央へ
+			let geometry = gdk::Display::default()
+				.and_then(|display| display.monitors().item(0))
+				.and_downcast::<gdk::Monitor>()
+				.map(|monitor| monitor.geometry());
+			let (origin_x, origin_y, width, height) = match geometry {
+				Some(rect) => (rect.x(), rect.y(), rect.width(), rect.height()),
+				None => {
+					let screen = XDefaultScreen(display);
+					(
+						0,
+						0,
+						XDisplayWidth(display, screen),
+						XDisplayHeight(display, screen),
+					)
+				}
+			};
 			eprintln!(
-				"splash center xid={} screen={}x{}",
-				xid, width, height
+				"splash center xid={} monitor={}x{}+{}+{}",
+				xid, width, height, origin_x, origin_y
 			);
-			XMoveWindow(display, xid, (width - 512) / 2, (height - 256) / 2);
+			XMoveWindow(
+				display,
+				xid,
+				origin_x + (width - 512) / 2,
+				origin_y + (height - 256) / 2,
+			);
 			XFlush(display);
 			XCloseDisplay(display);
 		}
