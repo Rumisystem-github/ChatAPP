@@ -1854,7 +1854,15 @@ fn open_file_viewer(app: &SharedApp, file: &AttachFile, content: &gtk::Widget) {
 	pack_start(&toolbar, &open_button, false, false, 0);
 	pack_start(&vbox, &toolbar, false, false, 0);
 	pack_start(&vbox, content, true, true, 0);
-	window.set_child(Some(&vbox));
+	//ビュワーもPLATEに載せてテーマを適用する
+	let plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	plate.set_margin_start(10);
+	plate.set_margin_end(10);
+	plate.set_margin_top(10);
+	plate.set_margin_bottom(10);
+	vbox.set_vexpand(true);
+	pack_start(plate.upcast_ref::<gtk::Box>(), &vbox, true, true, 0);
+	window.set_child(Some(&plate));
 
 	//保存: 保存先を選んで原本をダウンロードする
 	let app_save = app.clone();
@@ -6287,7 +6295,15 @@ fn show_settings(app: &SharedApp) {
 	info_page.attach(&version_label, 1, 0, 1, 1);
 	notebook.append_page(&info_page, Some(&gtk::Label::new(Some("情報"))));
 
-	window.set_child(Some(&notebook));
+	//設定画面もPLATEに載せてテーマを適用する
+	let plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	plate.set_margin_start(10);
+	plate.set_margin_end(10);
+	plate.set_margin_top(10);
+	plate.set_margin_bottom(10);
+	notebook.set_vexpand(true);
+	pack_start(plate.upcast_ref::<gtk::Box>(), &notebook, true, true, 0);
+	window.set_child(Some(&plate));
 	window.present();
 }
 
