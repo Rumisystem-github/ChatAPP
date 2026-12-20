@@ -6928,7 +6928,8 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 		 .splash-phase-current { background: #FED6E3; } \
 		 .splash-bar trough { background: #fff; border-radius: 3px; min-height: 8px; } \
 		 .splash-bar progress { background: #FED6E3; border-radius: 3px; } \
-		 .splash-bar-label { color: #fff; font-size: 9pt; }",
+		 .splash-bar-label { color: #fff; font-size: 9pt; } \
+		 .splash-version { color: #EC407A; font-size: 11pt; font-weight: bold; }",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
@@ -6990,6 +6991,14 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 	label.add_css_class("splash-text");
 	center.append(&label);
 	overlay.add_overlay(&center);
+	//右上のメッセージアイコンのところにバージョン
+	let version_label = gtk::Label::new(Some(concat!("v", env!("CARGO_PKG_VERSION"))));
+	version_label.add_css_class("splash-version");
+	version_label.set_halign(gtk::Align::End);
+	version_label.set_valign(gtk::Align::Start);
+	version_label.set_margin_top(28);
+	version_label.set_margin_end(36);
+	overlay.add_overlay(&version_label);
 	//下に瑠海式進捗バー
 	let progress_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
 	progress_box.set_valign(gtk::Align::End);
