@@ -78,9 +78,13 @@ pub fn set_background_image(path: Option<&std::path::Path>) {
 	});
 }
 
-fn background_pixbuf() -> gtk::gdk_pixbuf::Pixbuf {
-	if let Some(pixbuf) = BACKGROUND.with(|background| background.borrow().clone()) {
-		return pixbuf;
+fn background_pixbuf(use_custom: bool) -> gtk::gdk_pixbuf::Pixbuf {
+	if use_custom {
+		if let Some(pixbuf) =
+			BACKGROUND.with(|background| background.borrow().clone())
+		{
+			return pixbuf;
+		}
 	}
 	thread_local! {
 		static GRADIENT: RefCell<Option<gtk::gdk_pixbuf::Pixbuf>> =
@@ -128,14 +132,14 @@ fn background_pixbuf() -> gtk::gdk_pixbuf::Pixbuf {
 }
 
 //背景テクスチャ。ぼかし自体はGSKのblurノードでGPU側にやらせる
-fn background_texture() -> gdk::Texture {
+fn background_texture(use_custom: bool) -> gdk::Texture {
 	thread_local! {
 		static TEXTURE: RefCell<Option<(u64, gdk::Texture)>> =
 			const { RefCell::new(None) };
 	}
-	let pixbuf = background_pixbuf();
+	let pixbuf = background_pixbuf(use_custom);
 	//同じpixbufならテクスチャを使い回す(毎フレームのアップロード回避)
-	let key = GENERATION.with(|generation| generation.get());
+	let key = GENERATION.with(|generation| generation.get()) * 2 + use_custom as u64;
 	if let Some(texture) = TEXTURE.with(|cache| {
 		cache
 			.borrow()
@@ -160,8 +164,18 @@ fn background_texture() -> gdk::Texture {
 mod imp {
 	use super::*;
 
-	#[derive(Default)]
-	pub struct Plate;
+	pub struct Plate {
+		//カスタム背景を使うか。メインウィンドウ以外はテーマ既定にする
+		pub use_custom_background: std::cell::Cell<bool>,
+	}
+
+	impl Default for Plate {
+		fn default() -> Self {
+			Self {
+				use_custom_background: std::cell::Cell::new(true),
+			}
+		}
+	}
 
 	#[glib::object_subclass]
 	impl ObjectSubclass for Plate {
@@ -195,7 +209,7 @@ mod imp {
 				{
 					let root_width = root_widget.width() as f32;
 					let root_height = root_widget.height() as f32;
-					let texture = background_texture();
+					let texture = background_texture(self.use_custom_background.get());
 					//背景を窓へcoverで合わせ、GSKのblurノード(GPU)でぼかす
 					let scale = (root_width / texture.width() as f32)
 						.max(root_height / texture.height() as f32);
@@ -246,6 +260,10 @@ glib::wrapper! {
 }
 
 impl Plate {
+	pub fn set_use_custom_background(&self, use_custom: bool) {
+		self.imp().use_custom_background.set(use_custom);
+	}
+
 	pub fn new(orientation: gtk::Orientation, spacing: i32) -> Plate {
 		let plate: Plate = glib::Object::new();
 		plate.set_orientation(orientation);
