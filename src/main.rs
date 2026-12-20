@@ -6887,10 +6887,28 @@ fn build_ui_and_run(
 	pack_start(&home_pane, &home_dm_hint, false, false, 0);
 	pack_start(&home_pane, &home_dm_hbox, false, false, 0);
 	home_pane.set_valign(gtk::Align::Center);
-	right_stack.add_named(&home_pane, Some("home"));
-	//空ペイン
-	let empty_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
-	right_stack.add_named(&empty_pane, Some("empty"));
+	//ホーム画面もPLATEに載せる
+	let home_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	home_plate.set_margin_start(5);
+	home_plate.set_margin_end(10);
+	home_plate.set_margin_top(5);
+	home_plate.set_margin_bottom(10);
+	home_pane.set_vexpand(true);
+	pack_start(
+		home_plate.upcast_ref::<gtk::Box>(),
+		&home_pane,
+		true,
+		true,
+		0,
+	);
+	right_stack.add_named(&home_plate, Some("home"));
+	//空ペインもPLATEにする
+	let empty_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	empty_plate.set_margin_start(5);
+	empty_plate.set_margin_end(10);
+	empty_plate.set_margin_top(5);
+	empty_plate.set_margin_bottom(10);
+	right_stack.add_named(&empty_plate, Some("empty"));
 	//チャットペイン
 	let chat_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
 	let chat_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
