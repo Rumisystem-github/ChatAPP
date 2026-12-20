@@ -6869,6 +6869,8 @@ fn splash_window() -> gtk::Window {
 	center.set_valign(gtk::Align::Center);
 	let loading = gtk::Picture::new();
 	loading.set_size_request(28, 28);
+	loading.set_can_shrink(true);
+	loading.set_content_fit(gtk::ContentFit::Contain);
 	let gif_loader = gdk_pixbuf::PixbufLoader::new();
 	let _ = gif_loader.write(include_bytes!("../asset/splash/loading.gif"));
 	let _ = gif_loader.close();
