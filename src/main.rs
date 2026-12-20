@@ -6791,18 +6791,47 @@ fn main() {
 			glib::MainContext::default().iteration(true);
 		}
 	}
-	let self_root = match net::signed_api(&auth, &config.account_url, "GET", "/api/session/self", None)
+	//認証確認とストリーミング接続は別スレッドで行い、待つ間メインコンテキストを回して
+	//スプラッシュのGIFが止まらないようにする
+	let (connect_sender, connect_receiver) = channel();
 	{
-		Ok(root) => root,
-		Err(detail) => {
+		let config = config.clone();
+		let auth = auth.clone();
+		std::thread::spawn(move || {
+			let result = net::signed_api(&auth, &config.account_url, "GET", "/api/session/self", None)
+				.map_err(|detail| (true, detail))
+				.and_then(|self_root| {
+					net::stream_first_connect(&config, &auth)
+						.map(|first_stream| (self_root, first_stream))
+						.map_err(|detail| (false, detail))
+				});
+			let _ = connect_sender.send(result);
+		});
+	}
+	let connect_result = loop {
+		match connect_receiver.try_recv() {
+			Ok(result) => break result,
+			Err(std::sync::mpsc::TryRecvError::Empty) => {
+				glib::MainContext::default().iteration(true);
+			}
+			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+				break Err((false, "接続スレッドが終了しました".to_string()));
+			}
+		}
+	};
+	let (self_root, first_stream) = match connect_result {
+		Ok(pair) => pair,
+		Err((is_auth, detail)) => {
 			wait_window.destroy();
-			if startup_dialog(
-				&format!(
+			let message = if is_auth {
+				format!(
 					"アカウントの認証確認に失敗しました。TOKENが無効な可能性があります\n▼詳細\n{}",
 					detail
-				),
-				Some("再試行"),
-			) {
+				)
+			} else {
+				format!("エラーが発生しました。\n▼詳細\n{}", detail)
+			};
+			if startup_dialog(&message, Some("再試行")) {
 				restart_self();
 			}
 			return;
@@ -6815,19 +6844,6 @@ fn main() {
 	let self_display_name = value_text(user_dict.get("NAME"))
 		.or_else(|| value_text(self_root.get("NAME")))
 		.unwrap_or_default();
-	let first_stream = match net::stream_first_connect(&config, &auth) {
-		Ok(stream) => stream,
-		Err(detail) => {
-			wait_window.destroy();
-			if startup_dialog(
-				&format!("エラーが発生しました。\n▼詳細\n{}", detail),
-				Some("再試行"),
-			) {
-				restart_self();
-			}
-			return;
-		}
-	};
 	wait_window.destroy();
 
 	build_ui_and_run(config, db, auth, self_user_id, self_display_name, first_stream);
