@@ -1414,33 +1414,17 @@ enum DownloadEvent {
 	Done(bool),
 }
 
-//原本をダウンロードしてバイト列で受け取る(別スレッド)
-fn download_bytes(url: String, on_done: impl Fn(Option<Vec<u8>>) + 'static) {
-	//完了はチャネルで受け取り、timeoutで拾う
-	let (sender, receiver) = channel::<Option<Vec<u8>>>();
-	std::thread::spawn(move || {
-		let _ = sender.send(net::http_get_url(&url));
-	});
-	glib::timeout_add_local(Duration::from_millis(100), move || {
-		match receiver.try_recv() {
-			Ok(data) => {
-				on_done(data);
-				glib::ControlFlow::Break
-			}
-			Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-				on_done(None);
-				glib::ControlFlow::Break
-			}
-		}
-	});
-}
+//バイナリ/テキストビュワーで表示する上限。
+//全体をメモリへ読まず、キャッシュファイルから少しずつ読んで表示する。
+//テキストは従来の上限まで、16進ダンプは表示文字列が約4.6倍に膨らむため少なめにする
+const BINARY_VIEWER_TEXT_LIMIT: u64 = 16 * 1024 * 1024;
+const BINARY_VIEWER_HEX_LIMIT: u64 = 1024 * 1024;
 
 //バイナリの16進ダンプ(オフセット・大文字16進数・ASCII)
-fn hex_dump_text(data: &[u8]) -> String {
+fn hex_dump_text(data: &[u8], offset: u64) -> String {
 	let mut out = String::new();
 	for (index, chunk) in data.chunks(16).enumerate() {
-		out.push_str(&format!("{:08X}  ", index * 16));
+		out.push_str(&format!("{:08X}  ", offset + (index * 16) as u64));
 		for i in 0..16 {
 			if i == 8 {
 				out.push(' ');
@@ -1463,8 +1447,168 @@ fn hex_dump_text(data: &[u8]) -> String {
 	out
 }
 
-//バイナリ/テキストビュワー。テキストとして読めればテキスト、
-//そうでなければ16進ダンプを表示する
+//ファイルの先頭limitバイトがテキストとして読めるか、
+//少しずつ読んで確かめる(全体をメモリへ読まない)
+fn is_text_file_head(path: &std::path::Path, limit: u64) -> bool {
+	use std::io::Read;
+	let mut file = match std::fs::File::open(path) {
+		Ok(file) => file,
+		Err(_) => return false,
+	};
+	let mut rest = limit;
+	//チャンク境界で割れたマルチバイト文字の残り
+	let mut pending: Vec<u8> = Vec::new();
+	let mut buf = vec![0u8; 64 * 1024];
+	while rest > 0 {
+		let want = std::cmp::min(buf.len() as u64, rest) as usize;
+		let read = match file.read(&mut buf[..want]) {
+			Ok(0) => break,
+			Ok(read) => read,
+			Err(_) => return false,
+		};
+		rest -= read as u64;
+		pending.extend_from_slice(&buf[..read]);
+		let valid_len = match std::str::from_utf8(&pending) {
+			Ok(_) => pending.len(),
+			Err(error) => {
+				if error.error_len().is_some() {
+					return false;
+				}
+				error.valid_up_to()
+			}
+		};
+		let text = match std::str::from_utf8(&pending[..valid_len]) {
+			Ok(text) => text,
+			Err(_) => return false,
+		};
+		if text.chars().any(|ch| {
+			ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t'
+		}) {
+			return false;
+		}
+		pending.drain(..valid_len);
+	}
+	//上限で切れた場合の未完成文字はテキスト扱いでよい。
+	//ファイル末尾まで読んで残っている場合は壊れたUTF-8
+	rest == 0 || pending.is_empty()
+}
+
+//キャッシュ済みファイルを少しずつ読んで、表示文字列を小分けに送る。
+//テキストとして読めればテキスト、そうでなければ16進ダンプ
+fn stream_binary_viewer(
+	path: &std::path::Path,
+	text_limit: u64,
+	hex_limit: u64,
+	sender: Sender<String>,
+) {
+	use std::io::Read;
+	let len = match std::fs::metadata(path) {
+		Ok(metadata) => metadata.len(),
+		Err(_) => {
+			let _ = sender.send("読み込みに失敗しました".to_string());
+			return;
+		}
+	};
+	if len == 0 {
+		let _ = sender.send(String::new());
+		return;
+	}
+	let is_text = is_text_file_head(path, text_limit);
+	let limit = if is_text { text_limit } else { hex_limit };
+	let mut file = match std::fs::File::open(path) {
+		Ok(file) => file,
+		Err(_) => {
+			let _ = sender.send("読み込みに失敗しました".to_string());
+			return;
+		}
+	};
+	let mut rest = std::cmp::min(len, limit);
+	let mut offset: u64 = 0;
+	let mut pending: Vec<u8> = Vec::new();
+	let chunk_size = if is_text { 64 * 1024 } else { 16 * 1024 };
+	let mut buf = vec![0u8; chunk_size];
+	while rest > 0 {
+		let want = std::cmp::min(buf.len() as u64, rest) as usize;
+		let read = match file.read(&mut buf[..want]) {
+			Ok(0) => break,
+			Ok(read) => read,
+			Err(_) => break,
+		};
+		rest -= read as u64;
+		if is_text {
+			pending.extend_from_slice(&buf[..read]);
+			let valid_len = match std::str::from_utf8(&pending) {
+				Ok(_) => pending.len(),
+				Err(error) => error.valid_up_to(),
+			};
+			if valid_len > 0 {
+				let piece =
+					String::from_utf8_lossy(&pending[..valid_len]).into_owned();
+				pending.drain(..valid_len);
+				if sender.send(piece).is_err() {
+					return;
+				}
+			}
+		} else {
+			let piece = hex_dump_text(&buf[..read], offset);
+			offset += read as u64;
+			if sender.send(piece).is_err() {
+				return;
+			}
+		}
+	}
+	if len > limit {
+		let _ = sender.send(format!(
+			"\n…(大きいため先頭{}だけ表示しています。全体は{}で、「保存」か「既定のアプリで開く」で開けます)\n",
+			format_size(limit),
+			format_size(len)
+		));
+	}
+}
+
+//キャッシュ済みファイルの内容を、別スレッドで少しずつ読んで
+//バッファへ小分けに追加していく(GUIを固めない)
+fn fill_binary_viewer(buffer: gtk::TextBuffer, path: std::path::PathBuf) {
+	let (sender, receiver) = channel::<String>();
+	std::thread::spawn(move || {
+		stream_binary_viewer(
+			&path,
+			BINARY_VIEWER_TEXT_LIMIT,
+			BINARY_VIEWER_HEX_LIMIT,
+			sender,
+		);
+	});
+	let mut started = false;
+	glib::timeout_add_local(Duration::from_millis(16), move || {
+		//1回に足すのは数片までにして、描画へ譲る
+		for _ in 0..4 {
+			match receiver.try_recv() {
+				Ok(piece) => {
+					if started == false {
+						buffer.set_text(&piece);
+						started = true;
+					} else {
+						let mut end = buffer.end_iter();
+						buffer.insert(&mut end, &piece);
+					}
+				}
+				Err(std::sync::mpsc::TryRecvError::Empty) => {
+					return glib::ControlFlow::Continue;
+				}
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					if started == false {
+						buffer.set_text("読み込みに失敗しました");
+					}
+					return glib::ControlFlow::Break;
+				}
+			}
+		}
+		glib::ControlFlow::Continue
+	});
+}
+
+//バイナリ/テキストビュワー。原本はキャッシュへストリーミングで落としてから、
+//少しずつ読んで表示する(16MiBを超えても開ける)
 fn open_binary_viewer(app: &SharedApp, file: &AttachFile) {
 	let text_view = gtk::TextView::new();
 	text_view.set_editable(false);
@@ -1478,22 +1622,42 @@ fn open_binary_viewer(app: &SharedApp, file: &AttachFile) {
 	open_file_viewer(app, file, &scroll.upcast::<gtk::Widget>());
 
 	let buffer = text_view.buffer();
-	download_bytes(file.url.clone(), move |data| {
-		let text = match data {
-			Some(data) => match std::str::from_utf8(&data) {
-				Ok(text)
-					if text.chars().any(|ch| {
-						ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t'
-					}) == false =>
-				{
-					text.to_string()
-				}
-				_ => hex_dump_text(&data),
-			},
-			None => "読み込みに失敗しました(16MiBを超えるファイルは表示できません)".to_string(),
-		};
-		buffer.set_text(&text);
-	});
+	let path = viewer_temp_path(file);
+	//ダウンロード済みなら再ダウンロードせず表示する
+	if cached_viewer_path(file).is_some() {
+		fill_binary_viewer(buffer, path);
+		return;
+	}
+	if let Some(dir) = path.parent() {
+		if std::fs::create_dir_all(dir).is_err() {
+			buffer.set_text("読み込みに失敗しました");
+			return;
+		}
+	}
+	let buffer_progress = buffer.clone();
+	let path_done = path.clone();
+	download_file_to_progress(
+		file.url.clone(),
+		path,
+		move |received, total| {
+			buffer_progress.set_text(&match total {
+				Some(total) if total > 0 => format!(
+					"読み込み中… {}% ({} / {})",
+					received * 100 / total,
+					format_size(received),
+					format_size(total)
+				),
+				_ => format!("読み込み中… {}", format_size(received)),
+			});
+		},
+		move |ok| {
+			if ok {
+				fill_binary_viewer(buffer.clone(), path_done.clone());
+			} else {
+				buffer.set_text("読み込みに失敗しました");
+			}
+		},
+	);
 }
 
 //動画ビュワー。一時ファイルへダウンロードしてGtkVideoで再生する
@@ -6399,4 +6563,34 @@ mod tests {
 			]
 		);
 	}
+
+	#[test]
+	fn binary_viewer_streams_text_and_hex_with_limit() {
+		let dir = std::env::temp_dir().join(format!(
+			"rumichat-binary-viewer-test-{}",
+			std::process::id()
+		));
+		let _ = std::fs::create_dir_all(&dir);
+
+		//テキストはそのまま、上限を超えたら先頭だけ+案内
+		let text_path = dir.join("text.txt");
+		std::fs::write(&text_path, "あいうえおかきくけこ").unwrap();
+		let (sender, receiver) = channel::<String>();
+		stream_binary_viewer(&text_path, 12, 4, sender);
+		let shown: String = receiver.iter().collect();
+		assert!(shown.starts_with("あいうえ"));
+		assert!(shown.contains("先頭12Bだけ表示"));
+
+		//バイナリは16進ダンプ、上限を超えたら先頭だけ+案内
+		let bin_path = dir.join("bin.dat");
+		std::fs::write(&bin_path, [0x00u8, 0x01, 0xAB, 0xFF, 0x10, 0x20]).unwrap();
+		let (sender, receiver) = channel::<String>();
+		stream_binary_viewer(&bin_path, 1024, 4, sender);
+		let shown: String = receiver.iter().collect();
+		assert!(shown.starts_with("00000000  00 01 AB FF"));
+		assert!(shown.contains("先頭4Bだけ表示"));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
 }
