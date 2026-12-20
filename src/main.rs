@@ -5746,6 +5746,8 @@ fn show_settings(app: &SharedApp) {
 		&appearance_page,
 		Some(&gtk::Label::new(Some("外観"))),
 	);
+	//タブの順番は外観・チャット・キャッシュ・情報
+	notebook.reorder_child(&appearance_page, Some(0));
 	{
 		let app = app.clone();
 		font_dropdown.connect_selected_notify(move |dropdown| {
