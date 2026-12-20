@@ -2854,20 +2854,29 @@ fn schedule_scroll_anchor_restore(app: &SharedApp, generation: u64) {
 	let app_anchor = app.clone();
 	let mut remain = 10;
 	glib::idle_add_local(move || {
-		let borrowed = app_anchor.borrow();
-		let anchor = borrowed.pending_scroll_anchor.borrow();
-		if let Some((row, offset, anchor_generation)) = anchor.as_ref() {
-			if *anchor_generation == generation {
-				if let Some((_, y)) =
-					row.translate_coordinates(&borrowed.msg_list, 0.0, 0.0)
+		//set_valueでvalue-changedが同期発火し、そちらがborrow_mutするため、
+		//borrowを保持したままset_valueしない
+		let target = {
+			let borrowed = app_anchor.borrow();
+			let anchor = borrowed.pending_scroll_anchor.borrow();
+			match anchor.as_ref() {
+				Some((row, offset, anchor_generation))
+					if *anchor_generation == generation =>
 				{
-					borrowed.msg_scroll.vadjustment().set_value(y - offset);
+					row.translate_coordinates(&borrowed.msg_list, 0.0, 0.0)
+						.map(|(_, y)| {
+							(borrowed.msg_scroll.vadjustment(), y - offset)
+						})
 				}
+				_ => None,
 			}
+		};
+		if let Some((adjustment, value)) = target {
+			adjustment.set_value(value);
 		}
-		drop(anchor);
 		remain -= 1;
 		if remain <= 0 {
+			let borrowed = app_anchor.borrow();
 			let mut anchor = borrowed.pending_scroll_anchor.borrow_mut();
 			if matches!(anchor.as_ref(), Some((_, _, g)) if *g == generation) {
 				*anchor = None;
@@ -6497,7 +6506,11 @@ fn build_ui_and_run(
 			//どこまで遡っているかを記録する(500ms間引き)。
 			//一番下へ戻ったら記録を消す。復元途中は記録しない
 			{
-				let mut borrowed = app_scroll.borrow_mut();
+				//borrow保持中に発火した場合は記録を諦める(panic回避)
+				let mut borrowed = match app_scroll.try_borrow_mut() {
+					Ok(borrowed) => borrowed,
+					Err(_) => return,
+				};
 				if borrowed.restore_scroll.is_none()
 					&& borrowed.scroll_save_last.elapsed()
 						>= std::time::Duration::from_millis(500)
