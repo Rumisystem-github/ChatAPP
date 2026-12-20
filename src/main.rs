@@ -6681,7 +6681,16 @@ fn main() {
 	//フェーズ:SQL読み込み、Vulkan初期化、アセット読み込み、データ取得、認証、サーバー接続
 	let (splash, splash_progress) = splash_window();
 	splash.present();
-	center_splash(&splash);
+	//表示が確定してから中央へ寄せる(早すぎるとWMに上書きされる)
+	{
+		let splash_weak = splash.downgrade();
+		glib::timeout_add_local(Duration::from_millis(100), move || {
+			if let Some(splash) = splash_weak.upgrade() {
+				center_splash(&splash);
+			}
+			glib::ControlFlow::Break
+		});
+	}
 	splash_progress.set(0, "データベースを開く", 0.0, "rumichat.db", 0.0, "SQL読み込み");
 	//スプラッシュが出た直後は2秒ほど待つ(wait中は進捗バーを出さない)
 	{
