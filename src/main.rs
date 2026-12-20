@@ -7128,15 +7128,21 @@ fn center_splash_windows(window: &gtk::Window) {
 fn center_splash_macos(window: &gtk::Window) {
 	#[link(name = "objc")]
 	extern "C" {
-		fn gdk_macos_surface_get_native_window(
-			surface: *mut std::ffi::c_void,
-		) -> *mut std::ffi::c_void;
+		fn g_object_get(object: *mut std::ffi::c_void, first_property_name: *const u8, ...);
 		fn objc_msgSend(receiver: *mut std::ffi::c_void, selector: *mut std::ffi::c_void, ...) -> *mut std::ffi::c_void;
 		fn sel_registerName(name: *const u8) -> *mut std::ffi::c_void;
 	}
 	let Some(surface) = window.surface() else { return };
 	unsafe {
-		let native = gdk_macos_surface_get_native_window(surface.as_ptr() as *mut _);
+		//GdkMacosSurfaceの"native"プロパティがNSWindow*。
+		//公開のgetter関数は無い(gdk_macos_surface_get_native_windowは存在しない)
+		let mut native: *mut std::ffi::c_void = std::ptr::null_mut();
+		g_object_get(
+			surface.as_ptr() as *mut _,
+			b"native\0".as_ptr(),
+			&mut native as *mut *mut std::ffi::c_void,
+			std::ptr::null::<u8>(),
+		);
 		if native.is_null() == false {
 			//NSWindow center
 			objc_msgSend(native, sel_registerName(b"center\0".as_ptr()));
