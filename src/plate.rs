@@ -73,9 +73,9 @@ pub fn set_background_image(path: Option<&std::path::Path>) {
 		}
 		None => None,
 	};
-	BACKGROUND.with(|background| {
-		*background.borrow_mut() = pixbuf;
-	});
+	//世代も進める。直接BACKGROUNDへ書くとテクスチャキャッシュが
+	//古い背景のまま残り、画像変更・既定へ戻すときにぼかしが追従しない
+	set_background_pixbuf(pixbuf);
 }
 
 fn background_pixbuf(use_custom: bool) -> gtk::gdk_pixbuf::Pixbuf {
