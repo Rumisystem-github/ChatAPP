@@ -1,0 +1,165 @@
+/*AuroraGlass (https://rumishistem.co.jp/design/) のGTK版。
+GTKのCSSにはbackdrop-filterが無いため、ぼかしは再現できない。
+代わりに窓全体へオーロラのグラデーションを敷き、その上の面を
+半透明グラデーション+白い内側ハイライト+影にしてガラス感を出す*/
+@define-color primary #FED6E3;
+@define-color primary_tr #FFEEF3;
+@define-color primary_hover #FFD2E1;
+@define-color secondary #A8EDEA;
+@define-color secondary_tr #D4FFFC;
+@define-color link #0F766E;
+@define-color plate_border rgba(131, 131, 131, 0.35);
+
+window {
+	background-image:
+		linear-gradient(217deg, rgba(255, 218, 218, 0.45), rgba(255, 0, 0, 0) 70%),
+		linear-gradient(127deg, rgba(209, 255, 209, 0.45), rgba(0, 255, 0, 0) 70%),
+		linear-gradient(336deg, rgba(219, 219, 255, 0.45), rgba(0, 0, 255, 0) 70%),
+		linear-gradient(0deg, #F4FBFA, #F4FBFA);
+	color: #222;
+}
+
+.plate {
+	/*背景の半透明+ぼかしはPlateウィジェットのsnapshotで描く*/
+	border: 1px solid @plate_border;
+	border-radius: 5px;
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 8px 24px rgba(0, 0, 0, 0.08);
+}
+
+#left-header {
+	border-bottom: 1px solid @plate_border;
+}
+
+#left-list, #msg-list, list {
+	background: transparent;
+}
+
+#left-list row, #msg-list row {
+	background: transparent;
+	border-radius: 5px;
+}
+
+#left-list row:selected {
+	background-image: linear-gradient(135deg,
+		rgba(255, 238, 243, 0.85), rgba(212, 255, 252, 0.85));
+	color: #000;
+	box-shadow: inset 4px 0 @primary_hover, inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+#left-list row:selected label { color: #000; font-weight: bold; }
+
+button {
+	background-image: linear-gradient(0deg,
+		rgba(255, 255, 255, 0.35),
+		rgba(234, 234, 234, 0.30) 30%,
+		rgba(255, 255, 255, 0.18) 55%,
+		rgba(0, 0, 0, 0.03));
+	border: 1px solid @plate_border;
+	border-radius: 5px;
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 2px 6px rgba(0, 0, 0, 0.06);
+	color: #222;
+	padding: 4px 10px;
+}
+
+button:hover {
+	background-image: linear-gradient(135deg,
+		rgba(255, 238, 243, 0.9), rgba(212, 255, 252, 0.9));
+}
+
+button:active, button:checked {
+	background-image: linear-gradient(135deg, @primary, @secondary);
+}
+
+button:disabled { opacity: 0.45; }
+
+#group-icon, #group-icon-selected {
+	min-width: 48px;
+	min-height: 48px;
+	padding: 0;
+}
+
+#group-icon {
+	border-radius: 999px;
+	border: 2px solid transparent;
+	background-image: linear-gradient(135deg, @primary_tr, @secondary_tr);
+	color: #000;
+	font-weight: bold;
+}
+
+#group-icon-selected {
+	border-radius: 999px;
+	border: 2px solid #333;
+	background-image: linear-gradient(135deg, @primary, @secondary);
+	color: #000;
+	font-weight: bold;
+}
+
+#chat-title { font-weight: bold; font-size: 14pt; }
+
+#entry-scroll {
+	border: 1px solid @plate_border;
+	border-radius: 8px;
+	background-image: linear-gradient(135deg,
+		rgba(255, 255, 255, 0.55),
+		rgba(212, 255, 252, 0.35),
+		rgba(255, 238, 243, 0.35));
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 4px 14px rgba(0, 0, 0, 0.06);
+}
+
+#entry-placeholder { color: #888; }
+#message-row-editing { background: rgba(255, 248, 220, 0.65); border-radius: 5px; }
+
+#pending-file-tile, #pending-file-tile-image {
+	border: 1px solid @plate_border;
+	border-radius: 8px;
+	background-image: linear-gradient(135deg,
+		rgba(255, 255, 255, 0.5), rgba(212, 255, 252, 0.35));
+	padding: 4px;
+}
+
+#pending-file-name { font-size: 9pt; color: #555; }
+#pending-file-name-row { background: rgba(238, 238, 238, 0.8); border-radius: 4px; padding: 0 3px; }
+#pending-file-name-row-on-image { background: rgba(255, 255, 255, 0.75); border-radius: 4px; padding: 0 3px; }
+#pending-file-name-row button, #pending-file-name-row-on-image button {
+	padding: 0 2px; min-width: 0; min-height: 0;
+}
+#pending-file-preview-text { font-family: monospace; font-size: 7pt; color: #333; }
+#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }
+
+entry, textview, dropdown > button {
+	background-image: linear-gradient(135deg,
+		rgba(255, 255, 255, 0.55), rgba(212, 255, 252, 0.3));
+	border: 1px solid @plate_border;
+	border-radius: 5px;
+}
+
+notebook > header {
+	background-image: linear-gradient(135deg,
+		rgba(255, 255, 255, 0.4), rgba(254, 214, 227, 0.3));
+	border-bottom: 1px solid @plate_border;
+}
+
+notebook > header tab:checked {
+	background-image: linear-gradient(135deg, @primary_tr, @secondary_tr);
+}
+
+popover > contents, menu {
+	background-image: linear-gradient(135deg,
+		rgba(255, 255, 255, 0.85),
+		rgba(212, 255, 252, 0.75),
+		rgba(255, 238, 243, 0.75));
+	border: 1px solid @plate_border;
+	border-radius: 8px;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.10);
+}
+
+scrollbar slider {
+	background: rgba(131, 131, 131, 0.35);
+	border-radius: 999px;
+	min-width: 6px;
+	min-height: 6px;
+}
+
+scrollbar slider:hover { background: rgba(131, 131, 131, 0.55); }
+separator { background: @plate_border; }
+link { color: @link; }

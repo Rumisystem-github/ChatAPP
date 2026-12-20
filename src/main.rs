@@ -5,6 +5,7 @@
 //Windowsでダブルクリック起動したときにコンソール窓を出さない
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod db;
+mod plate;
 mod net;
 mod rsdf;
 
@@ -4720,6 +4721,7 @@ impl App {
 			"group-icon"
 		});
 		home_button.set_size_request(48, 48);
+		home_button.set_valign(gtk::Align::Center);
 		home_button.set_tooltip_text(Some("ホーム"));
 		let app_home = app.clone();
 		home_button.connect_clicked(move |_| {
@@ -4738,6 +4740,7 @@ impl App {
 				"group-icon"
 			});
 			button.set_size_request(48, 48);
+			button.set_valign(gtk::Align::Center);
 			let mut tooltip = group.name.clone();
 			if group.accepted == false {
 				tooltip.push_str("（承認待ち）");
@@ -4757,6 +4760,7 @@ impl App {
 		let plus_button = gtk::Button::with_label("+");
 		plus_button.set_widget_name("group-icon");
 		plus_button.set_size_request(48, 48);
+		plus_button.set_valign(gtk::Align::Center);
 		let app_plus = app.clone();
 		plus_button.connect_clicked(move |button| {
 			show_create_menu(&app_plus, button);
@@ -6319,29 +6323,9 @@ fn build_ui_and_run(
 	self_display_name: String,
 	first_stream: net::StreamKind,
 ) {
-	//CSS
+	//CSS(AuroraGlassテーマ)
 	let css = gtk::CssProvider::new();
-	css.load_from_data(
-		"\
-		#group-icon { border-radius: 999px; border: 2px solid transparent; background: #ADD8E6; color: #000; font-weight: bold; }\n\
-		#group-icon-selected { border-radius: 999px; border: 2px solid #333; background: #ADD8E6; color: #000; font-weight: bold; }\n\
-		#group-bar { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
-		#chat-title { font-weight: bold; font-size: 14pt; }\n\
-		#left-header { background: #F5F5F5; border-bottom: 1px solid #DDD; }\n\
-		#left-list row:selected { background: #BFE3F2; color: #000; box-shadow: inset 4px 0 #1E88C7; }\n\
-		#left-list row:selected label { color: #000; font-weight: bold; }\n\
-		#message-row-editing { background: #FFF8DC; }\n\
-		#entry-scroll { border: 1px solid #B0B0B0; border-radius: 6px; background: #FFF; }\n\
-		#entry-placeholder { color: #888; }\n\
-		#pending-file-tile { border: 1px solid #B0B0B0; border-radius: 8px; background: #FAFAFA; padding: 4px; }\n\
-		#pending-file-name { font-size: 9pt; color: #555; }\n\
-		#pending-file-tile-image { border: 1px solid #B0B0B0; border-radius: 8px; padding: 4px; }\n\
-		#pending-file-name-row { background: #EEEEEE; border-radius: 4px; padding: 0 3px; }\n\
-		#pending-file-name-row-on-image { background: rgba(255,255,255,0.75); border-radius: 4px; padding: 0 3px; }\n\
-		#pending-file-name-row button, #pending-file-name-row-on-image button { padding: 0 2px; min-width: 0; min-height: 0; }\n\
-		#pending-file-preview-text { font-family: monospace; font-size: 7pt; color: #333; }\n\
-		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n",
-	);
+	css.load_from_data(include_str!("aurora_glass.css"));
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
 			&display,
@@ -6366,7 +6350,7 @@ fn build_ui_and_run(
 	window.set_child(Some(&vbox));
 
 	//上バー
-	let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+	let top_bar = plate::Plate::new(gtk::Orientation::Horizontal, 0);
 	top_bar.set_widget_name("group-bar");
 	let bar_scroll = gtk::ScrolledWindow::new();
 	bar_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
@@ -6376,8 +6360,8 @@ fn build_ui_and_run(
 	group_bar.set_margin_top(6);
 	group_bar.set_margin_bottom(6);
 	bar_scroll.set_child(Some(&group_bar));
-	pack_start(&top_bar, &bar_scroll, true, true, 0);
-	pack_start(&top_bar, 
+	pack_start(top_bar.upcast_ref::<gtk::Box>(), &bar_scroll, true, true, 0);
+	pack_start(top_bar.upcast_ref::<gtk::Box>(), 
 		&gtk::Separator::new(gtk::Orientation::Vertical),
 		false,
 		false,
@@ -6391,7 +6375,10 @@ fn build_ui_and_run(
 	pack_start(&self_box, &self_name, false, false, 0);
 	pack_start(&self_box, &settings_button, false, false, 0);
 	self_box.set_margin_end(8);
-	pack_start(&top_bar, &self_box, false, false, 0);
+	pack_start(top_bar.upcast_ref::<gtk::Box>(), &self_box, false, false, 0);
+	top_bar.set_margin_start(8);
+	top_bar.set_margin_end(8);
+	top_bar.set_margin_top(8);
 	pack_start(&vbox, &top_bar, false, false, 0);
 
 	//下:左一覧+右ペイン
@@ -6399,7 +6386,7 @@ fn build_ui_and_run(
 	paned.set_position(280);
 	pack_start(&vbox, &paned, true, true, 0);
 
-	let left_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+	let left_box = plate::Plate::new(gtk::Orientation::Vertical, 0);
 	let left_header_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	left_header_box.set_widget_name("left-header");
 	let left_header = gtk::Label::new(Some("ホーム"));
@@ -6410,13 +6397,17 @@ fn build_ui_and_run(
 	left_menu_button.set_tooltip_text(Some("グループメニュー"));
 	pack_start(&left_header_box, &left_header, true, true, 0);
 	pack_start(&left_header_box, &left_menu_button, false, false, 0);
-	pack_start(&left_box, &left_header_box, false, false, 0);
+	pack_start(left_box.upcast_ref::<gtk::Box>(), &left_header_box, false, false, 0);
 	let left_scroll = gtk::ScrolledWindow::new();
 	left_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 	let left_list = gtk::ListBox::new();
 	left_list.set_widget_name("left-list");
 	left_scroll.set_child(Some(&left_list));
-	pack_start(&left_box, &left_scroll, true, true, 0);
+	pack_start(left_box.upcast_ref::<gtk::Box>(), &left_scroll, true, true, 0);
+	left_box.set_margin_start(8);
+	left_box.set_margin_end(4);
+	left_box.set_margin_top(8);
+	left_box.set_margin_bottom(8);
 	paned.set_start_child(Some(&left_box));
 	paned.set_resize_start_child(false);
 	paned.set_shrink_start_child(false);
@@ -6466,8 +6457,12 @@ fn build_ui_and_run(
 	member_icon_box.set_margin_end(8);
 	member_icon_scroll.set_child(Some(&member_icon_box));
 	pack_start(&chat_header, &member_icon_scroll, true, true, 0);
-	pack_start(&chat_pane, &chat_header, false, false, 0);
-	pack_start(&chat_pane, 
+	let chat_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	chat_plate.set_margin_start(4);
+	chat_plate.set_margin_end(8);
+	chat_plate.set_margin_top(8);
+	pack_start(chat_plate.upcast_ref::<gtk::Box>(), &chat_header, false, false, 0);
+	pack_start(chat_plate.upcast_ref::<gtk::Box>(),
 		&gtk::Separator::new(gtk::Orientation::Horizontal),
 		false,
 		false,
@@ -6488,7 +6483,8 @@ fn build_ui_and_run(
 	scroll_bottom_button.set_margin_bottom(16);
 	scroll_bottom_button.set_visible(false);
 	msg_overlay.add_overlay(&scroll_bottom_button);
-	pack_start(&chat_pane, &msg_overlay, true, true, 0);
+	pack_start(chat_plate.upcast_ref::<gtk::Box>(), &msg_overlay, true, true, 0);
+	pack_start(&chat_pane, &chat_plate, true, true, 0);
 	let entry_hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 	entry_hbox.set_margin_start(8);
 	entry_hbox.set_margin_end(8);
@@ -6542,8 +6538,14 @@ fn build_ui_and_run(
 	pending_file_bar.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	pending_file_bar.set_child(Some(&pending_file_box));
 	pending_file_bar.set_visible(false);
-	pack_start(&chat_pane, &pending_file_bar, false, false, 0);
-	pack_start(&chat_pane, &entry_hbox, false, false, 0);
+	let entry_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
+	entry_plate.set_margin_start(4);
+	entry_plate.set_margin_end(8);
+	entry_plate.set_margin_top(8);
+	entry_plate.set_margin_bottom(8);
+	pack_start(entry_plate.upcast_ref::<gtk::Box>(), &pending_file_bar, false, false, 0);
+	pack_start(entry_plate.upcast_ref::<gtk::Box>(), &entry_hbox, false, false, 0);
+	pack_start(&chat_pane, &entry_plate, false, false, 0);
 	right_stack.add_named(&chat_pane, Some("chat"));
 	right_stack.set_visible_child_name("home");
 	paned.set_end_child(Some(&right_stack));
