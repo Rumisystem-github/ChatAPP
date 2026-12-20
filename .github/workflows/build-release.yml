@@ -931,10 +931,28 @@ jobs:
           set -euo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" > source.tar.gz
           tar -xzf source.tar.gz --strip-components=1
-      - name: 依存を入れる (macOS / GTK2)
-        if: runner.os == 'macOS'
+      - name: 依存を入れる (macOS arm64 / GTK2)
+        if: matrix.name == 'macos-legacy-arm64'
         shell: bash
         run: brew install gtk+ pkg-config
+      - name: 依存を入れる (macOS x86_64 / GTK2)
+        if: matrix.name == 'macos-legacy-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Intel用Homebrewはボトルが無く全ソースビルドで遅すぎるため、
+          # 通常ビルドのx86_64依存と同じくconda-forgeのosx-64で用意する
+          mkdir -p "$HOME/micromamba/bin"
+          curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest \
+            | tar -xvj -C "$HOME/micromamba" bin/micromamba
+          export MAMBA_ROOT_PREFIX="$HOME/micromamba"
+          # libintl-develは明示する。glibの.pcが-lintlを要求するが、
+          # ランタイムだけではlibintl.dylib(リンク名)が無いため
+          CONDA_SUBDIR=osx-64 "$HOME/micromamba/bin/micromamba" create -y \
+            -p "$PWD/.conda-legacy-x86_64" -c conda-forge --platform osx-64 \
+            gtk2 pkg-config libintl-devel
+          ls .conda-legacy-x86_64/lib/libgtk-quartz-2.0.dylib \
+            .conda-legacy-x86_64/lib/libintl.dylib
       - name: MSYS2 (Windows / GTK2)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
@@ -971,8 +989,16 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "10.13"
         run: |
           set -euo pipefail
-          cd legacy
-          PKG_CONFIG_PATH="$(brew --prefix gtk+)/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/usr/local/lib/pkgconfig" make
+          if [ "${{ matrix.name }}" = "macos-legacy-x86_64" ]; then
+            conda_prefix="$PWD/.conda-legacy-x86_64"
+            cd legacy
+            PATH="${conda_prefix}/bin:$PATH" \
+              PKG_CONFIG_PATH="${conda_prefix}/lib/pkgconfig:${conda_prefix}/share/pkgconfig" \
+              make
+          else
+            cd legacy
+            PKG_CONFIG_PATH="$(brew --prefix gtk+)/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/usr/local/lib/pkgconfig" make
+          fi
       - name: ビルド (legacy / Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
