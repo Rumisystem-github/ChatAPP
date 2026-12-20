@@ -13,7 +13,7 @@ pub struct Db {
 unsafe impl Send for Db {}
 unsafe impl Sync for Db {}
 
-const DB_VERSION: i64 = 4;
+const DB_VERSION: i64 = 5;
 
 //マイグレーション。添字+1がその版数になる
 const MIGRATION_LIST: &[&str] = &[
@@ -29,6 +29,10 @@ const MIGRATION_LIST: &[&str] = &[
 	 CREATE TABLE HISTORY_DM (ID INTEGER NOT NULL PRIMARY KEY, ROOM_ID INTEGER NOT NULL);",
 	//V4: 部屋ごとにどこまで遡っていたか(先頭に見えていたメッセージとずれ)
 	"CREATE TABLE HISTORY_SCROLL (ROOM_ID INTEGER NOT NULL PRIMARY KEY, MESSAGE_ID INTEGER NOT NULL, OFFSET INTEGER NOT NULL);",
+	//V5: メッセージキャッシュ(画面遷移で即表示するため)
+	"CREATE TABLE CACHE_MESSAGE (ID INTEGER NOT NULL PRIMARY KEY, ROOM_ID INTEGER NOT NULL, USER_ID INTEGER NOT NULL, TEXT TEXT NOT NULL, CREATE_AT TEXT NOT NULL); \
+	 CREATE INDEX CACHE_MESSAGE_ROOM ON CACHE_MESSAGE (ROOM_ID, ID); \
+	 CREATE TABLE CACHE_MESSAGE_FILE (MESSAGE_ID INTEGER NOT NULL, NUMBER INTEGER NOT NULL, FILE_ID INTEGER NOT NULL, MIMETYPE TEXT NOT NULL, URL TEXT NOT NULL, PRIMARY KEY (MESSAGE_ID, NUMBER));",
 ];
 
 fn now_sec() -> i64 {
@@ -208,6 +212,8 @@ impl Db {
 	}
 
 	pub fn cache_clear_record(&self) {
+		let _ = self.exec("DELETE FROM CACHE_MESSAGE", &[]);
+		let _ = self.exec("DELETE FROM CACHE_MESSAGE_FILE", &[]);
 		let _ = self.exec("DELETE FROM CACHE_FILE", &[]);
 		let _ = self.exec("DELETE FROM CACHE_THUMB", &[]);
 	}
@@ -294,6 +300,106 @@ impl Db {
 		);
 	}
 
+	pub fn cache_message_put(
+		&self,
+		room_id: i64,
+		message_id: i64,
+		user_id: i64,
+		text: &str,
+		create_at: &str,
+		file_list: &[(i64, i64, &str, &str)],
+	) {
+		let _ = self.exec(
+			"INSERT INTO CACHE_MESSAGE (ID, ROOM_ID, USER_ID, TEXT, CREATE_AT) \
+			 VALUES (?1, ?2, ?3, ?4, ?5) \
+			 ON CONFLICT(ID) DO UPDATE SET ROOM_ID = excluded.ROOM_ID, \
+			 USER_ID = excluded.USER_ID, TEXT = excluded.TEXT, \
+			 CREATE_AT = excluded.CREATE_AT",
+			&[
+				Value::Int(message_id),
+				Value::Int(room_id),
+				Value::Int(user_id),
+				Value::Text(text.to_string()),
+				Value::Text(create_at.to_string()),
+			],
+		);
+		let _ = self.exec(
+			"DELETE FROM CACHE_MESSAGE_FILE WHERE MESSAGE_ID = ?1",
+			&[Value::Int(message_id)],
+		);
+		for (number, file_id, mimetype, url) in file_list {
+			let _ = self.exec(
+				"INSERT INTO CACHE_MESSAGE_FILE \
+				 (MESSAGE_ID, NUMBER, FILE_ID, MIMETYPE, URL) \
+				 VALUES (?1, ?2, ?3, ?4, ?5)",
+				&[
+					Value::Int(message_id),
+					Value::Int(*number),
+					Value::Int(*file_id),
+					Value::Text(mimetype.to_string()),
+					Value::Text(url.to_string()),
+				],
+			);
+		}
+	}
+
+	//部屋の最新limit件を新しい順で返す
+	pub fn cache_message_list(&self, room_id: i64, limit: i64) -> Vec<CachedMessage> {
+		let row_list = self.query_rows(
+			"SELECT ID, USER_ID, TEXT, CREATE_AT FROM CACHE_MESSAGE \
+			 WHERE ROOM_ID = ?1 ORDER BY ID DESC LIMIT ?2",
+			&[Value::Int(room_id), Value::Int(limit)],
+		);
+		row_list
+			.into_iter()
+			.filter_map(|column_list| {
+				let message_id = column_list.first()?.parse().ok()?;
+				let file_list = self
+					.query_rows(
+						"SELECT NUMBER, FILE_ID, MIMETYPE, URL \
+						 FROM CACHE_MESSAGE_FILE WHERE MESSAGE_ID = ?1 \
+						 ORDER BY NUMBER",
+						&[Value::Int(message_id)],
+					)
+					.into_iter()
+					.filter_map(|file_column_list| {
+						Some(CachedMessageFile {
+							number: file_column_list.first()?.parse().ok()?,
+							file_id: file_column_list.get(1)?.parse().ok()?,
+							mimetype: file_column_list.get(2)?.clone(),
+							url: file_column_list.get(3)?.clone(),
+						})
+					})
+					.collect();
+				Some(CachedMessage {
+					message_id,
+					user_id: column_list.get(1)?.parse().ok()?,
+					text: column_list.get(2)?.clone(),
+					create_at: column_list.get(3)?.clone(),
+					file_list,
+				})
+			})
+			.collect()
+	}
+
+	pub fn cache_message_update_text(&self, message_id: i64, text: &str) {
+		let _ = self.exec(
+			"UPDATE CACHE_MESSAGE SET TEXT = ?2 WHERE ID = ?1",
+			&[Value::Int(message_id), Value::Text(text.to_string())],
+		);
+	}
+
+	pub fn cache_message_delete(&self, message_id: i64) {
+		let _ = self.exec(
+			"DELETE FROM CACHE_MESSAGE WHERE ID = ?1",
+			&[Value::Int(message_id)],
+		);
+		let _ = self.exec(
+			"DELETE FROM CACHE_MESSAGE_FILE WHERE MESSAGE_ID = ?1",
+			&[Value::Int(message_id)],
+		);
+	}
+
 	//---------- 低レベル ----------
 	fn exec(&self, sql: &str, param_list: &[Value]) -> bool {
 		self.run(sql, param_list, false).is_some()
@@ -335,6 +441,79 @@ impl Db {
 			};
 			ffi::sqlite3_finalize(stmt);
 			result
+		}
+	}
+
+	fn query_rows(&self, sql: &str, param_list: &[Value]) -> Vec<Vec<String>> {
+		let handle = match self.handle.lock() {
+			Ok(guard) => *guard,
+			Err(_) => return Vec::new(),
+		};
+		unsafe {
+			let sql_c = match CString::new(sql) {
+				Ok(sql_c) => sql_c,
+				Err(_) => return Vec::new(),
+			};
+			let mut stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
+			if ffi::sqlite3_prepare_v2(
+				handle,
+				sql_c.as_ptr(),
+				-1,
+				&mut stmt,
+				std::ptr::null_mut(),
+			) != ffi::SQLITE_OK
+			{
+				return Vec::new();
+			}
+			for (index, value) in param_list.iter().enumerate() {
+				let position = (index + 1) as i32;
+				match value {
+					Value::Int(number) => {
+						ffi::sqlite3_bind_int64(stmt, position, *number);
+					}
+					Value::Text(text) => {
+						ffi::sqlite3_bind_text(
+							stmt,
+							position,
+							text.as_ptr() as *const std::ffi::c_char,
+							text.len() as i32,
+							ffi::SQLITE_TRANSIENT(),
+						);
+					}
+					Value::Blob(data) => {
+						ffi::sqlite3_bind_blob(
+							stmt,
+							position,
+							data.as_ptr() as *const std::ffi::c_void,
+							data.len() as i32,
+							ffi::SQLITE_TRANSIENT(),
+						);
+					}
+				}
+			}
+			let mut row_list = Vec::new();
+			while ffi::sqlite3_step(stmt) == ffi::SQLITE_ROW {
+				let column_count = ffi::sqlite3_column_count(stmt);
+				let mut column_list = Vec::new();
+				for column in 0..column_count {
+					let text = ffi::sqlite3_column_text(stmt, column);
+					let len = ffi::sqlite3_column_bytes(stmt, column);
+					if text.is_null() || len < 0 {
+						column_list.push(String::new());
+					} else {
+						column_list.push(
+							String::from_utf8_lossy(std::slice::from_raw_parts(
+								text,
+								len as usize,
+							))
+							.into_owned(),
+						);
+					}
+				}
+				row_list.push(column_list);
+			}
+			ffi::sqlite3_finalize(stmt);
+			row_list
 		}
 	}
 
@@ -433,6 +612,21 @@ impl Drop for Db {
 	}
 }
 
+pub struct CachedMessage {
+	pub message_id: i64,
+	pub user_id: i64,
+	pub text: String,
+	pub create_at: String,
+	pub file_list: Vec<CachedMessageFile>,
+}
+
+pub struct CachedMessageFile {
+	pub number: i64,
+	pub file_id: i64,
+	pub mimetype: String,
+	pub url: String,
+}
+
 enum Value {
 	Int(i64),
 	Text(String),
@@ -454,7 +648,7 @@ mod tests {
 			let db = Db::open(&path).unwrap();
 			assert_eq!(
 				db.query_one("SELECT VALUE FROM META WHERE NAME = 'DB_VERSION'", &[]),
-				Some("4".to_string())
+				Some("5".to_string())
 			);
 			assert!(db.setting_set("send_key", "enter"));
 			assert_eq!(db.setting_get("send_key"), Some("enter".to_string()));
@@ -477,6 +671,16 @@ mod tests {
 			assert_eq!(db.history_scroll_get(7), Some((123, -4)));
 			db.history_scroll_delete(7);
 			assert_eq!(db.history_scroll_get(7), None);
+			db.cache_message_put(7, 10, 3, "hello", "2026-12-20", &[(0, 99, "image/png", "https://example.invalid/99")]);
+			db.cache_message_put(7, 11, 3, "world", "2026-12-20", &[]);
+			let cached_list = db.cache_message_list(7, 50);
+			assert_eq!(cached_list.len(), 2);
+			assert_eq!(cached_list[0].message_id, 11);
+			assert_eq!(cached_list[1].file_list[0].file_id, 99);
+			db.cache_message_update_text(10, "edited");
+			assert_eq!(db.cache_message_list(7, 50)[1].text, "edited");
+			db.cache_message_delete(10);
+			assert_eq!(db.cache_message_list(7, 50).len(), 1);
 		}
 		//再オープンでマイグレーションが二重に走らない
 		let db = Db::open(&path).unwrap();

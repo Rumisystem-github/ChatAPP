@@ -2977,6 +2977,32 @@ fn insert_message_value(app: &SharedApp, message: &Value) -> bool {
 		None => text,
 	};
 	let file_list = parse_attach_file_list(message);
+	//メッセージキャッシュへ保存する(画面遷移で即表示するため)
+	{
+		let room_id = value_i64(message.get("ROOM_ID"))
+			.or(app.borrow().current_room_id);
+		if let Some(room_id) = room_id {
+			let cache_file_list: Vec<(i64, i64, &str, &str)> = file_list
+				.iter()
+				.map(|file| {
+					(
+						file.number,
+						file.id,
+						file.mimetype.as_str(),
+						file.url.as_str(),
+					)
+				})
+				.collect();
+			app.borrow().db.cache_message_put(
+				room_id,
+				message_id,
+				user_id,
+				&text,
+				&create_at,
+				&cache_file_list,
+			);
+		}
+	}
 	let row = make_message_row(app, message_id, user_id, &text, &create_at, 0, file_list);
 	insert_row_sorted(app, row);
 	handle_dummy_for_message(app, message_id, user_id);
@@ -3248,6 +3274,51 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 			borrowed
 				.db
 				.history_group_set(borrowed.current_group_id, room_id);
+		}
+	}
+	//キャッシュがあれば先に表示し、最新取得は裏で同期する
+	{
+		let cached_list = app
+			.borrow()
+			.db
+			.cache_message_list(room_id, HISTORY_LIMIT as i64);
+		for cached in &cached_list {
+			let file_array: Vec<Value> = cached
+				.file_list
+				.iter()
+				.map(|file| {
+					Value::Dict(vec![
+						("ID".to_string(), Value::I64(file.file_id)),
+						("NUMBER".to_string(), Value::I64(file.number)),
+						(
+							"MIMETYPE".to_string(),
+							Value::String(file.mimetype.clone()),
+						),
+						("URL".to_string(), Value::String(file.url.clone())),
+					])
+				})
+				.collect();
+			let message = Value::Dict(vec![
+				("ID".to_string(), Value::I64(cached.message_id)),
+				("ROOM_ID".to_string(), Value::I64(room_id)),
+				("USER_ID".to_string(), Value::I64(cached.user_id)),
+				("TEXT".to_string(), Value::String(cached.text.clone())),
+				(
+					"CREATE_AT".to_string(),
+					Value::String(cached.create_at.clone()),
+				),
+				("FILE".to_string(), Value::Array(file_array)),
+			]);
+			insert_message_value(app, &message);
+		}
+		if cached_list.is_empty() == false {
+			let mut borrowed = app.borrow_mut();
+			borrowed.oldest_message_id = borrowed
+				.rows
+				.iter()
+				.filter(|r| r.dummy_token == 0)
+				.map(|r| r.message_id)
+				.min();
 		}
 	}
 	load_history(app, true);
@@ -4330,6 +4401,9 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 			}
 			match new_text {
 				Some(new_text) => {
+					app.borrow()
+						.db
+						.cache_message_update_text(message_id, &new_text);
 					let mut borrowed = app.borrow_mut();
 					let mut found = false;
 					for row in borrowed.rows.iter_mut() {
@@ -4360,6 +4434,7 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 			}
 		}
 		"DELETE_MESSAGE" => {
+			app.borrow().db.cache_message_delete(message_id);
 			let mut borrowed = app.borrow_mut();
 			borrowed.deleted_id_set.push(message_id);
 			if borrowed.deleted_id_set.len() > 256 {
