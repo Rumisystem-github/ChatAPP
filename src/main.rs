@@ -5547,7 +5547,9 @@ fn handle_job(app: &SharedApp, job: Job) {
 			{
 				let mut borrowed = app.borrow_mut();
 				let icon = icon_data.and_then(|data| {
-					let loader = gdk_pixbuf::PixbufLoader::new();
+					//表示は最大40pxなので、原寸でデコードして保持しない。
+					//高解像度アイコンでも128pxへ縮小しながら読む
+					let loader = scaled_pixbuf_loader(128, 128);
 					loader.write(&data).ok()?;
 					loader.close().ok()?;
 					loader.pixbuf()
