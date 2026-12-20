@@ -6161,7 +6161,17 @@ fn build_ui_and_run(
 	let msg_list = gtk::ListBox::new();
 	msg_list.set_selection_mode(gtk::SelectionMode::None);
 	msg_scroll.set_child(Some(&msg_list));
-	pack_start(&chat_pane, &msg_scroll, true, true, 0);
+	//上にスクロールしている間だけ右下に出る「一番下へ戻る」ボタン
+	let msg_overlay = gtk::Overlay::new();
+	msg_overlay.set_child(Some(&msg_scroll));
+	let scroll_bottom_button = gtk::Button::with_label("↓ 一番下へ戻る");
+	scroll_bottom_button.set_halign(gtk::Align::End);
+	scroll_bottom_button.set_valign(gtk::Align::End);
+	scroll_bottom_button.set_margin_end(16);
+	scroll_bottom_button.set_margin_bottom(16);
+	scroll_bottom_button.set_visible(false);
+	msg_overlay.add_overlay(&scroll_bottom_button);
+	pack_start(&chat_pane, &msg_overlay, true, true, 0);
 	let entry_hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 	entry_hbox.set_margin_start(8);
 	entry_hbox.set_margin_end(8);
@@ -6407,14 +6417,23 @@ fn build_ui_and_run(
 			}
 		});
 	}
+	{
+		let app_bottom = app.clone();
+		scroll_bottom_button.connect_clicked(move |_| {
+			app_bottom.borrow().stick_to_bottom.set(true);
+			scroll_to_bottom(&app_bottom);
+		});
+	}
 	//上端近くで過去履歴を読む
 	let app_scroll = app.clone();
 	{ let adjustment = msg_scroll.vadjustment();
 		let stick_to_bottom = app.borrow().stick_to_bottom.clone();
+		let button = scroll_bottom_button.clone();
 		adjustment.connect_value_changed(move |adjustment| {
-			stick_to_bottom.set(
-				adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0,
-			);
+			let near_bottom =
+				adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0;
+			stick_to_bottom.set(near_bottom);
+			button.set_visible(near_bottom == false);
 			//一番上まで来てからではなく、1画面分手前で先読みする
 			if adjustment.value() < adjustment.page_size() {
 				let should_load = {
