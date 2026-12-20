@@ -13,7 +13,7 @@ pub struct Db {
 unsafe impl Send for Db {}
 unsafe impl Sync for Db {}
 
-const DB_VERSION: i64 = 3;
+const DB_VERSION: i64 = 4;
 
 //マイグレーション。添字+1がその版数になる
 const MIGRATION_LIST: &[&str] = &[
@@ -27,6 +27,8 @@ const MIGRATION_LIST: &[&str] = &[
 	//V3: グループごとに最後に開いていた部屋と、ホームで最後に開いていたDM
 	"CREATE TABLE HISTORY_GROUP (GROUP_ID INTEGER NOT NULL PRIMARY KEY, ROOM_ID INTEGER NOT NULL);
 	 CREATE TABLE HISTORY_DM (ID INTEGER NOT NULL PRIMARY KEY, ROOM_ID INTEGER NOT NULL);",
+	//V4: 部屋ごとにどこまで遡っていたか(先頭に見えていたメッセージとずれ)
+	"CREATE TABLE HISTORY_SCROLL (ROOM_ID INTEGER NOT NULL PRIMARY KEY, MESSAGE_ID INTEGER NOT NULL, OFFSET INTEGER NOT NULL);",
 ];
 
 fn now_sec() -> i64 {
@@ -257,6 +259,41 @@ impl Db {
 		);
 	}
 
+	pub fn history_scroll_get(&self, room_id: i64) -> Option<(i64, i64)> {
+		let message_id = self
+			.query_one(
+				"SELECT MESSAGE_ID FROM HISTORY_SCROLL WHERE ROOM_ID = ?1",
+				&[Value::Int(room_id)],
+			)?
+			.parse()
+			.ok()?;
+		let offset = self
+			.query_one(
+				"SELECT OFFSET FROM HISTORY_SCROLL WHERE ROOM_ID = ?1",
+				&[Value::Int(room_id)],
+			)?
+			.parse()
+			.ok()?;
+		Some((message_id, offset))
+	}
+
+	pub fn history_scroll_set(&self, room_id: i64, message_id: i64, offset: i64) {
+		let _ = self.exec(
+			"INSERT INTO HISTORY_SCROLL (ROOM_ID, MESSAGE_ID, OFFSET) \
+			 VALUES (?1, ?2, ?3) \
+			 ON CONFLICT(ROOM_ID) DO UPDATE SET MESSAGE_ID = excluded.MESSAGE_ID, \
+			 OFFSET = excluded.OFFSET",
+			&[Value::Int(room_id), Value::Int(message_id), Value::Int(offset)],
+		);
+	}
+
+	pub fn history_scroll_delete(&self, room_id: i64) {
+		let _ = self.exec(
+			"DELETE FROM HISTORY_SCROLL WHERE ROOM_ID = ?1",
+			&[Value::Int(room_id)],
+		);
+	}
+
 	//---------- 低レベル ----------
 	fn exec(&self, sql: &str, param_list: &[Value]) -> bool {
 		self.run(sql, param_list, false).is_some()
@@ -417,7 +454,7 @@ mod tests {
 			let db = Db::open(&path).unwrap();
 			assert_eq!(
 				db.query_one("SELECT VALUE FROM META WHERE NAME = 'DB_VERSION'", &[]),
-				Some("3".to_string())
+				Some("4".to_string())
 			);
 			assert!(db.setting_set("send_key", "enter"));
 			assert_eq!(db.setting_get("send_key"), Some("enter".to_string()));
@@ -436,6 +473,10 @@ mod tests {
 			assert_eq!(db.history_dm_get(), Some(100));
 			assert_eq!(db.history_group_get(5), Some(201));
 			assert_eq!(db.history_group_get(9), None);
+			db.history_scroll_set(7, 123, -4);
+			assert_eq!(db.history_scroll_get(7), Some((123, -4)));
+			db.history_scroll_delete(7);
+			assert_eq!(db.history_scroll_get(7), None);
 		}
 		//再オープンでマイグレーションが二重に走らない
 		let db = Db::open(&path).unwrap();
