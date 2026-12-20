@@ -1904,31 +1904,54 @@ fn build_attach_widget(app: &SharedApp, file: &AttachFile) -> gtk::Widget {
 								match std::fs::read(&thumb_path) {
 									Ok(data) if data.is_empty() == false => Some(data),
 									_ => {
-										//動画本体がキャッシュに無ければ落としてから先頭フレームを取る
+										//サムネのためだけに動画全体(最大1GiB)を落とさない。
+										//本体がキャッシュにあればそれを使い、無ければ
+										//ffmpegにURLを直接読ませる(Rangeで必要な分だけ)。
+										//それも駄目なら16MiB以下の動画だけ落として取る
 										let cached = std::fs::metadata(&cache_path)
 											.map(|metadata| metadata.len() > 0)
 											.unwrap_or(false);
-										let ready = if cached {
-											true
+										let frame = if cached {
+											video_frame_png_bytes(
+												&cache_path.to_string_lossy(),
+											)
 										} else {
-											if let Some(dir) = cache_path.parent() {
-												let _ = std::fs::create_dir_all(dir);
+											match video_frame_png_bytes(&url) {
+												Some(frame) => Some(frame),
+												None => {
+													if let Some(dir) = cache_path.parent() {
+														let _ =
+															std::fs::create_dir_all(dir);
+													}
+													let part_path =
+														unique_temp_path(&cache_path);
+													let downloaded =
+														net::http_download_url_to_file_limited(
+															&url,
+															&part_path,
+															&|_, _| {},
+															Some(16 * 1024 * 1024),
+														);
+													let ready = downloaded
+														&& std::fs::rename(
+															&part_path,
+															&cache_path,
+														)
+														.is_ok();
+													if ready == false {
+														let _ = std::fs::remove_file(
+															&part_path,
+														);
+													}
+													if ready {
+														video_frame_png_bytes(
+															&cache_path.to_string_lossy(),
+														)
+													} else {
+														None
+													}
+												}
 											}
-											let part_path = unique_temp_path(&cache_path);
-											let downloaded =
-												net::http_download_url_to_file(
-													&url,
-													&part_path,
-													&|_, _| {},
-												);
-											downloaded
-												&& std::fs::rename(&part_path, &cache_path)
-													.is_ok()
-										};
-										let frame = if ready {
-											video_frame_png_bytes(&cache_path)
-										} else {
-											None
 										};
 										if let Some(frame) = &frame {
 											write_cache_file(&thumb_path, frame);
@@ -2824,23 +2847,44 @@ fn video_frame_pixbuf(path: &std::path::Path) -> Option<gdk_pixbuf::Pixbuf> {
 	result
 }
 
-//映像の先頭フレームをPNGバイト列で返す(スレッド間受け渡し用)
-fn video_frame_png_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+//映像の先頭フレームをPNGバイト列で返す(スレッド間受け渡し用)。
+//入力はローカルパスでもURLでもよい。URLのときはffmpegがRangeで
+//必要な部分だけ読むので、動画全体をダウンロードせずに済む
+fn video_frame_png_bytes(input: &str) -> Option<Vec<u8>> {
 	for seek in ["1", "0"] {
 		let output_path = unique_temp_path(
 			&std::env::temp_dir().join(format!("rumichat-thumb-{}.png", seek)),
 		)
 		.with_extension("png");
-		let status = std::process::Command::new("ffmpeg")
-			.args(["-v", "error", "-ss", seek, "-i"])
-			.arg(path)
+		let mut child = match std::process::Command::new("ffmpeg")
+			.args(["-v", "error", "-ss", seek, "-i", input])
 			.args(["-frames:v", "1", "-vf", "scale=480:-2", "-y"])
 			.arg(&output_path)
 			.stdout(std::process::Stdio::null())
 			.stderr(std::process::Stdio::null())
-			.status();
+			.spawn()
+		{
+			Ok(child) => child,
+			Err(_) => return None,
+		};
+		//ネットワーク入力で固まらないよう30秒で打ち切る
+		let deadline = std::time::Instant::now() + Duration::from_secs(30);
+		let status = loop {
+			match child.try_wait() {
+				Ok(Some(status)) => break Some(status),
+				Ok(None) => {
+					if std::time::Instant::now() >= deadline {
+						let _ = child.kill();
+						let _ = child.wait();
+						break None;
+					}
+					std::thread::sleep(Duration::from_millis(50));
+				}
+				Err(_) => break None,
+			}
+		};
 		let data = match status {
-			Ok(status) if status.success() => std::fs::read(&output_path).ok(),
+			Some(status) if status.success() => std::fs::read(&output_path).ok(),
 			_ => None,
 		};
 		let _ = std::fs::remove_file(&output_path);
