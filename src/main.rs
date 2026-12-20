@@ -6681,7 +6681,7 @@ fn main() {
 	//フェーズ:SQL読み込み、Vulkan初期化、アセット読み込み、データ取得、認証、サーバー接続
 	let (splash, splash_progress) = splash_window();
 	splash.present();
-	splash_progress.set(0, 0.0, 0.0, "SQL読み込み");
+	splash_progress.set(0, "データベースを開く", 0.0, "rumichat.db", 0.0, "SQL読み込み");
 	//スプラッシュが出た直後は2秒ほど待つ(wait中は進捗バーを出さない)
 	{
 		let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -6704,14 +6704,14 @@ fn main() {
 	//アプリ内SQLiteは設定ディレクトリに置く
 	//(Linux ~/.config/rumichat、macOS Library/Application Support/rumichat、
 	//Windows %APPDATA%\rumichat)
-	splash_progress.set(0, 0.5, 0.5, "SQL読み込み");
+	splash_progress.set(0, "マイグレーション", 0.5, "rumichat.db", 0.5, "SQL読み込み");
 	let db = std::sync::Arc::new(
 		db::Db::open(&config.config_dir.join("rumichat.db"))
 			.or_else(|| db::Db::open(std::path::Path::new(":memory:")))
 			.expect("SQLiteを開けない"),
 	);
-	splash_progress.set(1, 1.0, 1.0, "Vulkan初期化");
-	splash_progress.set(2, 0.0, 0.0, "アセット読み込み");
+	splash_progress.set(1, "描画初期化", 1.0, "GTK", 1.0, "Vulkan初期化");
+	splash_progress.set(2, "フォント登録", 0.0, "UDEV Gothic", 0.0, "アセット読み込み");
 	//TPM無し警告(初回のみ)
 	if net::tpm_device().is_none()
 		&& db.setting_get("no_tpm_warned").is_none()
@@ -6760,7 +6760,7 @@ fn main() {
 			}
 		}
 	}
-	splash_progress.set(4, 0.0, 0.0, "認証");
+	splash_progress.set(4, "トークン読み込み", 0.0, "TOKEN", 0.0, "認証");
 	let seed = match net::token_load(&db, &config) {
 		Some(seed) => seed,
 		None => {
@@ -6797,7 +6797,7 @@ fn main() {
 	let auth = Auth { seed, fingerprint };
 
 	//待機表示しつつ認証確認とストリーミング接続
-	splash_progress.set(5, 0.0, 0.0, "サーバー接続");
+	splash_progress.set(5, "認証確認と接続", 0.0, "ストリーミング", 0.0, "サーバー接続");
 	pump_main_context();
 	//デバッグ用:スプラッシュを数秒見せる(メインコンテキストを回すのでGIFも回る)
 	{
@@ -6859,7 +6859,7 @@ fn main() {
 	let self_display_name = value_text(user_dict.get("NAME"))
 		.or_else(|| value_text(self_root.get("NAME")))
 		.unwrap_or_default();
-	splash_progress.set(6, 1.0, 1.0, "データ取得");
+	splash_progress.set(6, "完了", 1.0, "完了", 1.0, "データ取得");
 	splash.destroy();
 
 	build_ui_and_run(config, db, auth, self_user_id, self_display_name, first_stream);
@@ -6871,12 +6871,14 @@ struct SplashProgress {
 	progress_box: gtk::Box,
 	phase_block_list: Vec<gtk::Box>,
 	task_bar: gtk::ProgressBar,
+	task_label: gtk::Label,
 	progress_bar: gtk::ProgressBar,
+	progress_label: gtk::Label,
 	label: gtk::Label,
 	current_phase: std::cell::Cell<usize>,
 }
 impl SplashProgress {
-	fn set(&self, phase: usize, task: f64, progress: f64, text: &str) {
+	fn set(&self, phase: usize, task_name: &str, task: f64, progress_name: &str, progress: f64, text: &str) {
 		self.current_phase.set(phase);
 		for (index, block) in self.phase_block_list.iter().enumerate() {
 			block.remove_css_class("splash-phase-done");
@@ -6888,7 +6890,17 @@ impl SplashProgress {
 			}
 		}
 		self.task_bar.set_fraction(task.clamp(0.0, 1.0));
+		self.task_label.set_text(&format!(
+			"{} {}%",
+			task_name,
+			(task.clamp(0.0, 1.0) * 100.0) as i32
+		));
 		self.progress_bar.set_fraction(progress.clamp(0.0, 1.0));
+		self.progress_label.set_text(&format!(
+			"{} {}%",
+			progress_name,
+			(progress.clamp(0.0, 1.0) * 100.0) as i32
+		));
 		self.label.set_text(text);
 		self.label.queue_resize();
 		if let Some(parent) = self.label.parent() {
@@ -6915,7 +6927,8 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 		 .splash-phase-done { background: #FED6E3; } \
 		 .splash-phase-current { background: #FED6E3; } \
 		 .splash-bar trough { background: #fff; border-radius: 3px; min-height: 8px; } \
-		 .splash-bar progress { background: #FED6E3; border-radius: 3px; }",
+		 .splash-bar progress { background: #FED6E3; border-radius: 3px; } \
+		 .splash-bar-label { color: #fff; font-size: 9pt; }",
 	);
 	if let Some(display) = gdk::Display::default() {
 		gtk::style_context_add_provider_for_display(
@@ -6993,9 +7006,17 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 		phase_block_list.push(block);
 	}
 	progress_box.append(&phase_box);
+	let task_label = gtk::Label::new(None);
+	task_label.add_css_class("splash-bar-label");
+	task_label.set_halign(gtk::Align::Start);
+	progress_box.append(&task_label);
 	let task_bar = gtk::ProgressBar::new();
 	task_bar.add_css_class("splash-bar");
 	progress_box.append(&task_bar);
+	let progress_label = gtk::Label::new(None);
+	progress_label.add_css_class("splash-bar-label");
+	progress_label.set_halign(gtk::Align::Start);
+	progress_box.append(&progress_label);
 	let progress_bar = gtk::ProgressBar::new();
 	progress_bar.add_css_class("splash-bar");
 	progress_box.append(&progress_bar);
@@ -7006,7 +7027,9 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 		progress_box,
 		phase_block_list,
 		task_bar,
+		task_label,
 		progress_bar,
+		progress_label,
 		label,
 		current_phase: std::cell::Cell::new(0),
 	});
