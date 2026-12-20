@@ -443,8 +443,8 @@ jobs:
           # UDEV Gothic(Regular/Bold)を同梱する。起動時に
           # setup_bundled_fontがfontconfigへ向き先を教える
           mkdir -p "dist/${dist}/share/fonts"
-          cp fonts/UDEVGothic-Regular.ttf fonts/UDEVGothic-Bold.ttf \
-            fonts/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
+          cp asset/font/UDEVGothic-Regular.ttf asset/font/UDEVGothic-Bold.ttf \
+            asset/font/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
           # GTK4 / OpenSSLは実行環境のシステムライブラリを使う
           tar -I 'zstd -T0 -19' -cf "dist/${dist}.tar.zst" -C dist "${dist}"
           rm -rf "dist/${dist}"
@@ -716,8 +716,8 @@ jobs:
           # Contents/Resourcesへ移り、起動時にCoreTextへ
           # プロセス内登録される
           mkdir -p "dist/${dist}/share/fonts"
-          cp fonts/UDEVGothic-Regular.ttf fonts/UDEVGothic-Bold.ttf \
-            fonts/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
+          cp asset/font/UDEVGothic-Regular.ttf asset/font/UDEVGothic-Bold.ttf \
+            asset/font/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
 
           # ---- .appに組み立ててdmgにする ----
           # 本体はContents/MacOS、lib/share/icon.pngはContents/Resources。
@@ -855,8 +855,8 @@ jobs:
           # GDIへの私的登録とfontconfigへの向き先指示をする。
           # fontconfig本体の設定も同梱し、生成設定からincludeする
           mkdir -p "dist/${dist}/share/fonts"
-          cp fonts/UDEVGothic-Regular.ttf fonts/UDEVGothic-Bold.ttf \
-            fonts/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
+          cp asset/font/UDEVGothic-Regular.ttf asset/font/UDEVGothic-Bold.ttf \
+            asset/font/LICENSE-UDEVGothic.txt "dist/${dist}/share/fonts/"
           if [ -d "${prefix}/etc/fonts" ]; then
             mkdir -p "dist/${dist}/etc"
             cp -rL "${prefix}/etc/fonts" "dist/${dist}/etc/"
