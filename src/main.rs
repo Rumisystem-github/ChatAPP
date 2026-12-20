@@ -4834,11 +4834,14 @@ fn handle_job(app: &SharedApp, job: Job) {
 				Ok(root) => {
 					//過去読み込みは上へ挿入するので、挿入前のスクロール位置を
 					//覚えておき、size-allocateで増えた分だけずらして見た目を保つ
-					let mut scroll_before = None;
 					if initial == false {
 						let mut borrowed = app.borrow_mut();
 						let adjustment = borrowed.msg_scroll.vadjustment();
-						scroll_before = Some((adjustment.upper(), adjustment.value()));
+						//挿入でupperが変わるchangedが先に来るため、復元予約は挿入前に置く
+						borrowed.pending_scroll_restore.set(Some((
+							adjustment.upper(),
+							adjustment.value(),
+						)));
 						borrowed.inserting_older = true;
 					}
 					let mut received_count = 0;
@@ -4866,16 +4869,18 @@ fn handle_job(app: &SharedApp, job: Job) {
 						//50件未満しか返らなければ、それより古いものは無い
 						borrowed.no_older = received_count < HISTORY_LIMIT;
 						borrowed.inserting_older = false;
-						if inserted_count > 0 {
-							if let Some(scroll_before) = scroll_before {
-								borrowed.pending_scroll_restore.set(Some(scroll_before));
-							}
-						}
 						borrowed.loading_initial = false;
 					}
 					if initial {
 						scroll_to_bottom(app);
 						flush_pending_event_list(app);
+					} else if inserted_count > 0 {
+						let pending = app.borrow().pending_scroll_restore.clone();
+						glib::idle_add_local_once(move || {
+							pending.set(None);
+						});
+					} else {
+						app.borrow().pending_scroll_restore.set(None);
 					}
 				}
 				Err(detail) => {
@@ -6274,7 +6279,8 @@ fn build_ui_and_run(
 		let app_stick = app.clone();
 		let adjustment = msg_scroll.vadjustment();
 		adjustment.connect_changed(move |adjustment| {
-			if let Some((old_upper, old_value)) = pending.take() {
+			if let Some((old_upper, old_value)) = pending.get() {
+				//高さが確定するまで複数回changedが来るので、予約はidle解除まで残す
 				adjustment.set_value(old_value + (adjustment.upper() - old_upper));
 			} else if stick_to_bottom.get()
 				&& app_stick.borrow().inserting_older == false
