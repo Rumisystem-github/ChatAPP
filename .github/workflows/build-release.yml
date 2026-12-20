@@ -872,6 +872,12 @@ jobs:
                   ldd "$file" 2>/dev/null \
                     | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\/ucrt64\/bin\/.*\.dll$/) print $i }' \
                     | while read -r dll; do
+                        # vulkan-1.dllはシステムのローダーを使う。
+                        # MSYS2のものを同梱すると古くて
+                        # vkBindImageMemory2等が無く起動できない
+                        case "$(basename "$dll")" in
+                          vulkan-1.dll) continue ;;
+                        esac
                         cp -n "$dll" "dist/${dist}/" || true
                       done
                 done
