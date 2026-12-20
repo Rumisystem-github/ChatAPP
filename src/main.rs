@@ -3427,7 +3427,12 @@ fn choose_attach_files(app: &SharedApp) {
 		refresh_pending_file_bar(&app_clone);
 		dialog.destroy();
 	});
-	dialog.show();
+	//ポップオーバーメニューが閉じるのと同時に開くと、メインウィンドウへ
+	//フォーカスが移ってGdk-CRITICAL(surface thaw)が出ることがあるため、
+	//1拍置いてから開く
+	glib::idle_add_local_once(move || {
+		dialog.show();
+	});
 }
 
 //---------- 送信・編集・削除 ----------
