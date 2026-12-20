@@ -380,6 +380,8 @@ struct App {
 	font_css: gtk::CssProvider,
 	theme_name: String,
 	theme_css: gtk::CssProvider,
+	group_icon_shape: String,
+	group_icon_css: gtk::CssProvider,
 	auth: Auth,
 	window: gtk::Window,
 	group_bar: gtk::Box,
@@ -5811,6 +5813,26 @@ fn apply_theme(app: &SharedApp, theme_name: &str) {
 	app.borrow().window.queue_draw();
 }
 
+fn apply_group_icon_shape(app: &SharedApp, shape: &str) {
+	let (css_provider, db) = {
+		let mut borrowed = app.borrow_mut();
+		borrowed.group_icon_shape = shape.to_string();
+		(borrowed.group_icon_css.clone(), borrowed.db.clone())
+	};
+	let radius = if shape == "square" { "5px" } else { "999px" };
+	css_provider.load_from_data(&format!(
+		"#group-icon, #group-icon-selected {{ border-radius: {radius}; }}"
+	));
+	if let Some(display) = gdk::Display::default() {
+		gtk::style_context_add_provider_for_display(
+			&display,
+			&css_provider,
+			gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+		);
+	}
+	let _ = db.setting_set("group_icon_shape", shape);
+}
+
 fn apply_font(app: &SharedApp, font_family: &str) {
 	let (css_provider, db) = {
 		let mut borrowed = app.borrow_mut();
@@ -5958,6 +5980,36 @@ fn show_settings(app: &SharedApp) {
 	theme_scroll.set_child(Some(&theme_box));
 	appearance_page.attach(&settings_row_label("テーマ"), 0, 1, 1, 1);
 	appearance_page.attach(&theme_scroll, 1, 1, 1, 1);
+	let shape_dropdown = gtk::DropDown::from_strings(&["円", "四角"]);
+	shape_dropdown.set_hexpand(true);
+	shape_dropdown.set_selected(
+		if app.borrow().group_icon_shape == "square" {
+			1
+		} else {
+			0
+		},
+	);
+	appearance_page.attach(
+		&settings_row_label("グループアイコンの形状"),
+		0,
+		2,
+		1,
+		1,
+	);
+	appearance_page.attach(&shape_dropdown, 1, 2, 1, 1);
+	{
+		let app = app.clone();
+		shape_dropdown.connect_selected_notify(move |dropdown| {
+			apply_group_icon_shape(
+				&app,
+				if dropdown.selected() == 1 {
+					"square"
+				} else {
+					"circle"
+				},
+			);
+		});
+	}
 	notebook.append_page(
 		&appearance_page,
 		Some(&gtk::Label::new(Some("外観"))),
@@ -6804,6 +6856,10 @@ fn build_ui_and_run(
 			.setting_get("theme")
 			.unwrap_or_else(|| "AuroraGlass".to_string()),
 		theme_css: gtk::CssProvider::new(),
+		group_icon_shape: db
+			.setting_get("group_icon_shape")
+			.unwrap_or_else(|| "circle".to_string()),
+		group_icon_css: gtk::CssProvider::new(),
 		config: config.clone(),
 		auth: auth.clone(),
 		window: window.clone(),
@@ -7150,6 +7206,8 @@ fn build_ui_and_run(
 		apply_font(&app, &font_family);
 		let theme_name = app.borrow().theme_name.clone();
 		apply_theme(&app, &theme_name);
+		let group_icon_shape = app.borrow().group_icon_shape.clone();
+		apply_group_icon_shape(&app, &group_icon_shape);
 	}
 	window.present();
 	app.borrow().rebuild_member_icons();
