@@ -5914,10 +5914,17 @@ fn background_css_text(db: &db::Db, selector: &str) -> String {
 		"gradient" => format!(
 			"{selector} {{ background: linear-gradient(135deg, {color1}, {color2}); }}"
 		),
-		"image" if image.is_empty() == false => format!(
-			"{selector} {{ background-image: url(\"file://{image}\"); \
-			 background-size: cover; background-position: center; }}"
-		),
+		"image" if image.is_empty() == false => {
+			//パスをそのまま埋めると空白・#・%やWindowsの
+			//ドライブレター・バックスラッシュでURLが壊れる
+			let uri = glib::filename_to_uri(&image, None)
+				.map(|uri| uri.to_string())
+				.unwrap_or_else(|_| format!("file://{image}"));
+			format!(
+				"{selector} {{ background-image: url(\"{uri}\"); \
+				 background-size: cover; background-position: center; }}"
+			)
+		}
 		_ => String::new(),
 	}
 }
