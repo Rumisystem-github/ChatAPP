@@ -13,7 +13,7 @@ pub struct Db {
 unsafe impl Send for Db {}
 unsafe impl Sync for Db {}
 
-const DB_VERSION: i64 = 1;
+const DB_VERSION: i64 = 2;
 
 //マイグレーション。添字+1がその版数になる
 const MIGRATION_LIST: &[&str] = &[
@@ -22,6 +22,8 @@ const MIGRATION_LIST: &[&str] = &[
 	 CREATE TABLE LOG (ID INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, CREATE_AT INTEGER NOT NULL, LEVEL TEXT NOT NULL, MESSAGE TEXT NOT NULL);
 	 CREATE TABLE CACHE_FILE (FILE_ID INTEGER NOT NULL PRIMARY KEY, MIMETYPE TEXT NOT NULL, PATH TEXT NOT NULL, SIZE INTEGER NOT NULL, CREATE_AT INTEGER NOT NULL);
 	 CREATE TABLE CACHE_THUMB (FILE_ID INTEGER NOT NULL PRIMARY KEY, PATH TEXT NOT NULL, SIZE INTEGER NOT NULL, CREATE_AT INTEGER NOT NULL);",
+	//V2: トークン(TPM封印済み、または平文の種)
+	"CREATE TABLE TOKEN (ID INTEGER NOT NULL PRIMARY KEY, DATA BLOB NOT NULL);",
 ];
 
 fn now_sec() -> i64 {
@@ -205,6 +207,23 @@ impl Db {
 		let _ = self.exec("DELETE FROM CACHE_THUMB", &[]);
 	}
 
+	//---------- トークン ----------
+	pub fn token_get(&self) -> Option<Vec<u8>> {
+		self.query_blob("SELECT DATA FROM TOKEN WHERE ID = 1", &[])
+	}
+
+	pub fn token_set(&self, data: &[u8]) -> bool {
+		self.exec(
+			"INSERT INTO TOKEN (ID, DATA) VALUES (1, ?1) \
+			 ON CONFLICT(ID) DO UPDATE SET DATA = excluded.DATA",
+			&[Value::Blob(data.to_vec())],
+		)
+	}
+
+	pub fn token_delete(&self) {
+		let _ = self.exec("DELETE FROM TOKEN WHERE ID = 1", &[]);
+	}
+
 	//---------- 低レベル ----------
 	fn exec(&self, sql: &str, param_list: &[Value]) -> bool {
 		self.run(sql, param_list, false).is_some()
@@ -212,6 +231,41 @@ impl Db {
 
 	fn query_one(&self, sql: &str, param_list: &[Value]) -> Option<String> {
 		self.run(sql, param_list, true)?
+	}
+
+	fn query_blob(&self, sql: &str, param_list: &[Value]) -> Option<Vec<u8>> {
+		let _ = param_list;
+		let handle = *self.handle.lock().ok()?;
+		unsafe {
+			let sql_c = CString::new(sql).ok()?;
+			let mut stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
+			if ffi::sqlite3_prepare_v2(
+				handle,
+				sql_c.as_ptr(),
+				-1,
+				&mut stmt,
+				std::ptr::null_mut(),
+			) != ffi::SQLITE_OK
+			{
+				return None;
+			}
+			let result = if ffi::sqlite3_step(stmt) == ffi::SQLITE_ROW {
+				let data = ffi::sqlite3_column_blob(stmt, 0);
+				let len = ffi::sqlite3_column_bytes(stmt, 0);
+				if data.is_null() || len < 0 {
+					None
+				} else {
+					Some(
+						std::slice::from_raw_parts(data as *const u8, len as usize)
+							.to_vec(),
+					)
+				}
+			} else {
+				None
+			};
+			ffi::sqlite3_finalize(stmt);
+			result
+		}
 	}
 
 	fn run(
@@ -254,6 +308,15 @@ impl Db {
 								position,
 								text.as_ptr() as *const std::ffi::c_char,
 								text.len() as i32,
+								ffi::SQLITE_TRANSIENT(),
+							);
+						}
+						Value::Blob(data) => {
+							ffi::sqlite3_bind_blob(
+								stmt,
+								position,
+								data.as_ptr() as *const std::ffi::c_void,
+								data.len() as i32,
 								ffi::SQLITE_TRANSIENT(),
 							);
 						}
@@ -303,6 +366,7 @@ impl Drop for Db {
 enum Value {
 	Int(i64),
 	Text(String),
+	Blob(Vec<u8>),
 }
 
 #[cfg(test)]
@@ -320,7 +384,7 @@ mod tests {
 			let db = Db::open(&path).unwrap();
 			assert_eq!(
 				db.query_one("SELECT VALUE FROM META WHERE NAME = 'DB_VERSION'", &[]),
-				Some("1".to_string())
+				Some("2".to_string())
 			);
 			assert!(db.setting_set("send_key", "enter"));
 			assert_eq!(db.setting_get("send_key"), Some("enter".to_string()));
@@ -331,6 +395,8 @@ mod tests {
 			assert_eq!(db.cache_file_path(42), Some(path.clone()));
 			db.cache_clear_record();
 			assert_eq!(db.cache_file_path(42), None);
+			assert!(db.token_set(&[1, 2, 3]));
+			assert_eq!(db.token_get(), Some(vec![1, 2, 3]));
 		}
 		//再オープンでマイグレーションが二重に走らない
 		let db = Db::open(&path).unwrap();
