@@ -11,6 +11,8 @@ rust-version = "1.85"
 #0.11系はrust-version 1.92を要求するため、1.85で通る0.10系に固定する
 gtk = { package = "gtk4", version = "=0.10.3", features = ["v4_8"] }
 openssl = "=0.10.82"
+#アプリ内SQLite(設定・ログ・キャッシュ情報)。bundledで同梱する
+libsqlite3-sys = { version = "=0.30.1", features = ["bundled"] }
 
 [profile.release]
 opt-level = 2
