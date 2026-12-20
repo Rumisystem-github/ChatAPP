@@ -6802,7 +6802,7 @@ fn build_ui_and_run(
 	let css = gtk::CssProvider::new();
 	css.load_from_data(
 		"\
-		.plate { border: 1px solid alpha(currentColor, 0.18); border-radius: 5px; }\n\
+		.plate { background-color: @theme_base_color; border: 1px solid alpha(currentColor, 0.18); border-radius: 5px; }\n\
 		#group-icon, #group-icon-selected { padding: 0; border-radius: 999px; font-weight: bold; }\n\
 		#group-icon { border: 2px solid transparent; }\n\
 		#group-icon-selected { border: 2px solid currentColor; }\n\
