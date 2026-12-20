@@ -6681,6 +6681,7 @@ fn main() {
 	//フェーズ:SQL読み込み、Vulkan初期化、アセット読み込み、データ取得、認証、サーバー接続
 	let (splash, splash_progress) = splash_window();
 	splash.present();
+	center_splash(&splash);
 	splash_progress.set(0, "データベースを開く", 0.0, "rumichat.db", 0.0, "SQL読み込み");
 	//スプラッシュが出た直後は2秒ほど待つ(wait中は進捗バーを出さない)
 	{
@@ -7065,6 +7066,113 @@ fn splash_window() -> (gtk::Window, std::rc::Rc<SplashProgress>) {
 		});
 	}
 	(window, progress)
+}
+
+//スプラッシュを画面中央へ寄せる。GTK4に位置指定APIが無いので
+//プラットフォーム固有の方法でやる。不明なOS・環境では何もしない
+fn center_splash(window: &gtk::Window) {
+	#[cfg(target_os = "windows")]
+	center_splash_windows(window);
+	#[cfg(target_os = "macos")]
+	center_splash_macos(window);
+	#[cfg(target_os = "linux")]
+	center_splash_linux(window);
+	let _ = window;
+}
+
+#[cfg(target_os = "windows")]
+fn center_splash_windows(window: &gtk::Window) {
+	extern "system" {
+		fn gdk_win32_surface_get_handle(surface: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+		fn GetSystemMetrics(index: i32) -> i32;
+		fn SetWindowPos(
+			hwnd: *mut std::ffi::c_void,
+			insert_after: *mut std::ffi::c_void,
+			x: i32,
+			y: i32,
+			cx: i32,
+			cy: i32,
+			flags: u32,
+		) -> i32;
+	}
+	let Some(surface) = window.surface() else { return };
+	unsafe {
+		let hwnd = gdk_win32_surface_get_handle(surface.as_ptr() as *mut _);
+		if hwnd.is_null() == false {
+			let screen_width = GetSystemMetrics(0);
+			let screen_height = GetSystemMetrics(1);
+			SetWindowPos(
+				hwnd,
+				std::ptr::null_mut(),
+				(screen_width - 512) / 2,
+				(screen_height - 256) / 2,
+				0,
+				0,
+				0x0001 | 0x0004,
+			);
+		}
+	}
+}
+
+#[cfg(target_os = "macos")]
+fn center_splash_macos(window: &gtk::Window) {
+	extern "C" {
+		fn gdk_macos_surface_get_native_window(
+			surface: *mut std::ffi::c_void,
+		) -> *mut std::ffi::c_void;
+		fn objc_msgSend(receiver: *mut std::ffi::c_void, selector: *mut std::ffi::c_void, ...) -> *mut std::ffi::c_void;
+		fn sel_registerName(name: *const u8) -> *mut std::ffi::c_void;
+	}
+	let Some(surface) = window.surface() else { return };
+	unsafe {
+		let native = gdk_macos_surface_get_native_window(surface.as_ptr() as *mut _);
+		if native.is_null() == false {
+			//NSWindow center
+			objc_msgSend(native, sel_registerName(b"center\0".as_ptr()));
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn center_splash_linux(window: &gtk::Window) {
+	if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+		//Waylandはアプリから位置を指定できない。
+		//対応コンポジタでは外部コマンドで中央へ寄せる
+		let title = "チャットクライアント";
+		let _ = std::process::Command::new("swaymsg")
+			.args([format!("[title=\"{}\"] move position center", title)])
+			.output();
+		let _ = std::process::Command::new("hyprctl")
+			.args(["dispatch", "centerwindow"])
+			.output();
+		return;
+	}
+	if std::env::var_os("DISPLAY").is_none() {
+		return;
+	}
+	extern "C" {
+		fn gdk_x11_surface_get_xid(surface: *mut std::ffi::c_void) -> u64;
+		fn XOpenDisplay(name: *const u8) -> *mut std::ffi::c_void;
+		fn XDefaultScreen(display: *mut std::ffi::c_void) -> i32;
+		fn XDisplayWidth(display: *mut std::ffi::c_void, screen: i32) -> i32;
+		fn XDisplayHeight(display: *mut std::ffi::c_void, screen: i32) -> i32;
+		fn XMoveWindow(display: *mut std::ffi::c_void, window: u64, x: i32, y: i32) -> i32;
+		fn XFlush(display: *mut std::ffi::c_void) -> i32;
+		fn XCloseDisplay(display: *mut std::ffi::c_void) -> i32;
+	}
+	let Some(surface) = window.surface() else { return };
+	unsafe {
+		let xid = gdk_x11_surface_get_xid(surface.as_ptr() as *mut _);
+		let display = XOpenDisplay(std::ptr::null());
+		if display.is_null() == false && xid != 0 {
+			let screen = XDefaultScreen(display);
+			let width = XDisplayWidth(display, screen);
+			let height = XDisplayHeight(display, screen);
+			XMoveWindow(display, xid, (width - 512) / 2, (height - 256) / 2);
+			XFlush(display);
+			XCloseDisplay(display);
+		}
+	}
 }
 
 fn build_ui_and_run(
