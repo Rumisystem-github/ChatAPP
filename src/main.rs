@@ -6784,6 +6784,13 @@ fn main() {
 	let wait_window = splash_window();
 	wait_window.present();
 	pump_main_context();
+	//デバッグ用:スプラッシュを数秒見せる(メインコンテキストを回すのでGIFも回る)
+	{
+		let deadline = std::time::Instant::now() + Duration::from_secs(3);
+		while std::time::Instant::now() < deadline {
+			glib::MainContext::default().iteration(true);
+		}
+	}
 	let self_root = match net::signed_api(&auth, &config.account_url, "GET", "/api/session/self", None)
 	{
 		Ok(root) => root,
