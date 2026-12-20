@@ -170,6 +170,6 @@ paned > separator {
 	background: transparent;
 	border: none;
 	box-shadow: none;
-	min-width: 8px;
+	min-width: 0px;
 	min-height: 8px;
 }

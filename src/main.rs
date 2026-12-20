@@ -6566,10 +6566,10 @@ fn build_ui_and_run(
 	let bar_scroll = gtk::ScrolledWindow::new();
 	bar_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	let group_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-	group_bar.set_margin_start(8);
-	group_bar.set_margin_end(8);
-	group_bar.set_margin_top(6);
-	group_bar.set_margin_bottom(6);
+	group_bar.set_margin_start(10);
+	group_bar.set_margin_end(10);
+	group_bar.set_margin_top(10);
+	group_bar.set_margin_bottom(10);
 	bar_scroll.set_child(Some(&group_bar));
 	pack_start(top_bar.upcast_ref::<gtk::Box>(), &bar_scroll, true, true, 0);
 	pack_start(top_bar.upcast_ref::<gtk::Box>(), 
@@ -6585,11 +6585,12 @@ fn build_ui_and_run(
 	pack_start(&self_box, &self_icon, false, false, 0);
 	pack_start(&self_box, &self_name, false, false, 0);
 	pack_start(&self_box, &settings_button, false, false, 0);
-	self_box.set_margin_end(8);
+	self_box.set_margin_end(10);
 	pack_start(top_bar.upcast_ref::<gtk::Box>(), &self_box, false, false, 0);
-	top_bar.set_margin_start(8);
-	top_bar.set_margin_end(8);
-	top_bar.set_margin_top(8);
+	top_bar.set_margin_start(10);
+	top_bar.set_margin_end(10);
+	top_bar.set_margin_top(10);
+	top_bar.set_margin_bottom(5);
 	pack_start(&vbox, &top_bar, false, false, 0);
 
 	//下:左一覧+右ペイン
@@ -6603,7 +6604,7 @@ fn build_ui_and_run(
 	let left_header = gtk::Label::new(Some("ホーム"));
 	left_header.set_halign(gtk::Align::Start);
 	left_header.set_ellipsize(pango::EllipsizeMode::End);
-	left_header.set_margin_start(8);
+	left_header.set_margin_start(10);
 	let left_menu_button = gtk::Button::with_label("☰");
 	left_menu_button.set_tooltip_text(Some("グループメニュー"));
 	pack_start(&left_header_box, &left_header, true, true, 0);
@@ -6615,10 +6616,10 @@ fn build_ui_and_run(
 	left_list.set_widget_name("left-list");
 	left_scroll.set_child(Some(&left_list));
 	pack_start(left_box.upcast_ref::<gtk::Box>(), &left_scroll, true, true, 0);
-	left_box.set_margin_start(8);
-	left_box.set_margin_end(4);
-	left_box.set_margin_top(8);
-	left_box.set_margin_bottom(8);
+	left_box.set_margin_start(10);
+	left_box.set_margin_end(5);
+	left_box.set_margin_top(5);
+	left_box.set_margin_bottom(10);
 	paned.set_start_child(Some(&left_box));
 	paned.set_resize_start_child(false);
 	paned.set_shrink_start_child(false);
@@ -6652,9 +6653,9 @@ fn build_ui_and_run(
 	chat_title.set_valign(gtk::Align::Center);
 	chat_title.set_ellipsize(pango::EllipsizeMode::End);
 	chat_title.set_max_width_chars(24);
-	chat_title.set_margin_start(14);
-	chat_title.set_margin_top(6);
-	chat_title.set_margin_bottom(6);
+	chat_title.set_margin_start(10);
+	chat_title.set_margin_top(10);
+	chat_title.set_margin_bottom(10);
 	pack_start(&chat_header, &chat_title, false, false, 0);
 	//グループ部屋のときだけ部屋名の横にメンバーアイコンを並べる。
 	//人数が多いときは横スクロールで見る
@@ -6665,13 +6666,14 @@ fn build_ui_and_run(
 	let member_icon_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 	member_icon_box.set_margin_top(4);
 	member_icon_box.set_margin_bottom(4);
-	member_icon_box.set_margin_end(8);
+	member_icon_box.set_margin_end(10);
 	member_icon_scroll.set_child(Some(&member_icon_box));
 	pack_start(&chat_header, &member_icon_scroll, true, true, 0);
 	let chat_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
-	chat_plate.set_margin_start(4);
-	chat_plate.set_margin_end(8);
-	chat_plate.set_margin_top(8);
+	chat_plate.set_margin_start(5);
+	chat_plate.set_margin_end(10);
+	chat_plate.set_margin_top(5);
+	chat_plate.set_margin_bottom(5);
 	pack_start(chat_plate.upcast_ref::<gtk::Box>(), &chat_header, false, false, 0);
 	pack_start(chat_plate.upcast_ref::<gtk::Box>(),
 		&gtk::Separator::new(gtk::Orientation::Horizontal),
@@ -6697,10 +6699,10 @@ fn build_ui_and_run(
 	pack_start(chat_plate.upcast_ref::<gtk::Box>(), &msg_overlay, true, true, 0);
 	pack_start(&chat_pane, &chat_plate, true, true, 0);
 	let entry_hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-	entry_hbox.set_margin_start(8);
-	entry_hbox.set_margin_end(8);
-	entry_hbox.set_margin_top(6);
-	entry_hbox.set_margin_bottom(6);
+	entry_hbox.set_margin_start(10);
+	entry_hbox.set_margin_end(10);
+	entry_hbox.set_margin_top(10);
+	entry_hbox.set_margin_bottom(10);
 	let plus_button = gtk::Button::with_label("+");
 	//メイン入力欄はTextView。macOSのGTK4 quartz IMは確定時に
 	//commitがpreedit_changedより先に出るため、GtkText(Entry)経路だと
@@ -6741,19 +6743,19 @@ fn build_ui_and_run(
 	let pending_file_box = gtk::Grid::new();
 	pending_file_box.set_column_spacing(8);
 	pending_file_box.set_valign(gtk::Align::Start);
-	pending_file_box.set_margin_start(8);
-	pending_file_box.set_margin_end(8);
-	pending_file_box.set_margin_top(6);
+	pending_file_box.set_margin_start(10);
+	pending_file_box.set_margin_end(10);
+	pending_file_box.set_margin_top(10);
 	pending_file_box.set_margin_bottom(2);
 	let pending_file_bar = gtk::ScrolledWindow::new();
 	pending_file_bar.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
 	pending_file_bar.set_child(Some(&pending_file_box));
 	pending_file_bar.set_visible(false);
 	let entry_plate = plate::Plate::new(gtk::Orientation::Vertical, 0);
-	entry_plate.set_margin_start(4);
-	entry_plate.set_margin_end(8);
-	entry_plate.set_margin_top(8);
-	entry_plate.set_margin_bottom(8);
+	entry_plate.set_margin_start(5);
+	entry_plate.set_margin_end(10);
+	entry_plate.set_margin_top(5);
+	entry_plate.set_margin_bottom(10);
 	pack_start(entry_plate.upcast_ref::<gtk::Box>(), &pending_file_bar, false, false, 0);
 	pack_start(entry_plate.upcast_ref::<gtk::Box>(), &entry_hbox, false, false, 0);
 	pack_start(&chat_pane, &entry_plate, false, false, 0);
