@@ -1551,20 +1551,32 @@ fn render_message_body(
 						);
 					}
 					cached => {
+						//ロード中・取得失敗は灰色四角を出しておく。
+						//Paintableだと環境によって空白になるため文字で出す
 						if cached.is_none() {
-							//ロード中は灰色四角を出しておく
 							missing_list.push(id);
-							buffer.insert_paintable(
-								&mut buffer.end_iter(),
-								&make_placeholder_paintable(),
-							);
-						} else {
-							//取得失敗も灰色四角で出す
-							buffer.insert_paintable(
-								&mut buffer.end_iter(),
-								&make_placeholder_paintable(),
-							);
 						}
+						let start = buffer.end_iter().offset();
+						buffer.insert(&mut buffer.end_iter(), "■");
+						let tag_table = buffer.tag_table();
+						let tag = match tag_table.lookup("emoji-placeholder")
+						{
+							Some(tag) => tag,
+							None => {
+								let tag = gtk::TextTag::new(Some(
+									"emoji-placeholder",
+								));
+								tag.set_foreground(Some("#808080"));
+								tag.set_scale(1.8);
+								tag_table.add(&tag);
+								tag
+							}
+						};
+						buffer.apply_tag(
+							&tag,
+							&buffer.iter_at_offset(start),
+							&buffer.end_iter(),
+						);
 					}
 				}
 			}
