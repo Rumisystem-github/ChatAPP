@@ -5212,6 +5212,52 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	scroll.set_overlay_scrolling(false);
 	scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Always);
 	scroll.set_child(Some(&list_view));
+	//ホイールは大きく・滑らかに。目標位置へ毎フレーム寄せる
+	{
+		let adjustment = scroll.vadjustment();
+		let target = Rc::new(Cell::new(adjustment.value()));
+		let ticking = Rc::new(Cell::new(false));
+		let wheel = gtk::EventControllerScroll::new(
+			gtk::EventControllerScrollFlags::VERTICAL,
+		);
+		let list_view_weak = list_view.downgrade();
+		wheel.connect_scroll(move |_, _dx, dy| {
+			if dy == 0.0 {
+				return glib::Propagation::Proceed;
+			}
+			let max = (adjustment.upper() - adjustment.page_size()).max(0.0);
+			//止まっているときは現在位置から、動いているときは目標から足す
+			let base = if ticking.get() {
+				target.get()
+			} else {
+				adjustment.value()
+			};
+			target.set((base + dy * 180.0).clamp(0.0, max));
+			if ticking.get() == false {
+				ticking.set(true);
+				let adjustment = adjustment.clone();
+				let target = target.clone();
+				let ticking = ticking.clone();
+				if let Some(list_view) = list_view_weak.upgrade() {
+					list_view.add_tick_callback(move |_, _| {
+						let current = adjustment.value();
+						let diff = target.get() - current;
+						if diff.abs() < 0.5 {
+							adjustment.set_value(target.get());
+							ticking.set(false);
+							return glib::ControlFlow::Break;
+						}
+						adjustment.set_value(current + diff * 0.35);
+						glib::ControlFlow::Continue
+					});
+				} else {
+					ticking.set(false);
+				}
+			}
+			glib::Propagation::Stop
+		});
+		list_view.add_controller(wheel);
+	}
 	let status = gtk::Label::new(Some("読み込み中…"));
 	status.set_halign(gtk::Align::Start);
 	pack_start(&vbox, &search, false, false, 0);
