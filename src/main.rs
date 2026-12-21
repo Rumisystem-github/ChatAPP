@@ -278,6 +278,7 @@ enum Job {
 	JoinDecision(ApiResult),
 	Profile(i64, Option<String>, Option<Vec<u8>>),
 	EmojiImage(i64, Option<Vec<u8>>),
+	EmojiAnimation(i64, Option<Vec<emoji::AnimFrame>>),
 }
 
 #[derive(Clone)]
@@ -1209,63 +1210,83 @@ thread_local! {
 }
 
 fn emoji_animation(id: i64) -> Option<Rc<EmojiAnimation>> {
-	if let Some(animation) =
-		EMOJI_ANIMATION_CACHE.with(|cache| cache.borrow().get(&id).cloned())
+	EMOJI_ANIMATION_CACHE
+		.with(|cache| cache.borrow().get(&id).cloned())
+		.flatten()
+}
+
+thread_local! {
+	static EMOJI_ANIMATION_FETCHING: RefCell<HashSet<i64>> =
+		RefCell::new(HashSet::new());
+}
+
+//GIF/APNGのフレーム取得を裏でやる。GUIスレッドで全フレームを
+//デコードすると固まるため。終わったらJobで戻る
+fn emoji_animation_request(app: &SharedApp, id: i64) {
+	let known = EMOJI_ANIMATION_CACHE
+		.with(|cache| cache.borrow().contains_key(&id));
+	if known
+		|| EMOJI_ANIMATION_FETCHING.with(|set| set.borrow().contains(&id))
 	{
-		return animation;
+		return;
 	}
-	let animation = emoji::image_cache_read(id)
-		.and_then(|data| emoji::decode_animation(&data))
-		.map(|frame_list| {
-			let mut total_ms = 0u64;
-			let mut width = EMOJI_DISPLAY_SIZE;
-			let mut height = EMOJI_DISPLAY_SIZE;
-			let texture_list: Vec<(gdk::Texture, u32)> = frame_list
-				.into_iter()
-				.map(|frame| {
-					total_ms += frame.delay_ms as u64;
-					let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
-						&glib::Bytes::from(&frame.rgba),
-						gdk_pixbuf::Colorspace::Rgb,
-						true,
-						8,
-						frame.width as i32,
-						frame.height as i32,
-						frame.width as i32 * 4,
-					);
-					//表示28pxの2倍まで縮小する
-					let ratio = f64::min(
-						56.0 / frame.width as f64,
-						56.0 / frame.height as f64,
-					)
-					.min(1.0);
-					let scaled_width =
-						((frame.width as f64 * ratio) as i32).max(1);
-					let scaled_height =
-						((frame.height as f64 * ratio) as i32).max(1);
-					width = (scaled_width / 2).max(1);
-					height = (scaled_height / 2).max(1);
-					let scaled = pixbuf
-						.scale_simple(
-							scaled_width,
-							scaled_height,
-							gdk_pixbuf::InterpType::Bilinear,
-						)
-						.unwrap_or(pixbuf);
-					(gdk::Texture::for_pixbuf(&scaled), frame.delay_ms)
-				})
-				.collect();
-			Rc::new(EmojiAnimation {
-				frame_list: texture_list,
-				total_ms: total_ms.max(1),
-				width,
-				height,
-			})
-		});
-	EMOJI_ANIMATION_CACHE.with(|cache| {
-		cache.borrow_mut().insert(id, animation.clone());
+	EMOJI_ANIMATION_FETCHING.with(|set| {
+		set.borrow_mut().insert(id);
 	});
-	animation
+	let sender = app.borrow().job_sender.clone();
+	std::thread::spawn(move || {
+		let frames = emoji::image_cache_read(id)
+			.and_then(|data| emoji::decode_animation(&data));
+		let _ = sender.send(Job::EmojiAnimation(id, frames));
+	});
+}
+
+fn build_emoji_animation(
+	frame_list: Vec<emoji::AnimFrame>,
+) -> Rc<EmojiAnimation> {
+	let mut total_ms = 0u64;
+	let mut width = EMOJI_DISPLAY_SIZE;
+	let mut height = EMOJI_DISPLAY_SIZE;
+	let texture_list: Vec<(gdk::Texture, u32)> = frame_list
+		.into_iter()
+		.map(|frame| {
+			total_ms += frame.delay_ms as u64;
+			let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+				&glib::Bytes::from(&frame.rgba),
+				gdk_pixbuf::Colorspace::Rgb,
+				true,
+				8,
+				frame.width as i32,
+				frame.height as i32,
+				frame.width as i32 * 4,
+			);
+			//表示28pxの2倍まで縮小する
+			let ratio = f64::min(
+				56.0 / frame.width as f64,
+				56.0 / frame.height as f64,
+			)
+			.min(1.0);
+			let scaled_width = ((frame.width as f64 * ratio) as i32).max(1);
+			let scaled_height =
+				((frame.height as f64 * ratio) as i32).max(1);
+			width = (scaled_width / 2).max(1);
+			height = (scaled_height / 2).max(1);
+			let scaled = pixbuf
+				.scale_simple(
+					scaled_width,
+					scaled_height,
+					gdk_pixbuf::InterpType::Bilinear,
+				)
+				.unwrap_or(pixbuf);
+			(gdk::Texture::for_pixbuf(&scaled), frame.delay_ms)
+		})
+		.collect();
+	Rc::new(EmojiAnimation {
+		frame_list: texture_list,
+		total_ms: total_ms.max(1),
+		width,
+		height,
+	})
 }
 
 impl EmojiAnimation {
@@ -1448,6 +1469,18 @@ fn render_message_body(
 					);
 					continue;
 				}
+				//GIF/APNGはフレーム取得が終わるまで静止画で出し、
+				//取得開始のため不足一覧へ入れる
+				let animated_pending = EMOJI_ANIMATION_CACHE
+					.with(|cache| cache.borrow().contains_key(&id))
+					== false
+					&& emoji::registry_by_id(id).is_some_and(|info| {
+						info.mimetype == "image/gif"
+							|| info.mimetype == "image/apng"
+					});
+				if animated_pending {
+					missing_list.push(id);
+				}
 				match emoji_image_cached(id) {
 					Some(Some(pixbuf)) => {
 						buffer.insert_paintable(
@@ -1514,6 +1547,7 @@ fn refresh_message_body(app: &SharedApp, row_index: usize) {
 	let missing_list = render_message_body(&body, &link_list, &text);
 	for id in missing_list {
 		ensure_emoji_image(app, id);
+		emoji_animation_request(app, id);
 	}
 }
 
@@ -3177,6 +3211,7 @@ fn make_message_row(
 	let missing_list = render_message_body(&body, &body_link_list, text);
 	for id in missing_list {
 		ensure_emoji_image(app, id);
+		emoji_animation_request(app, id);
 	}
 	//リンク部分のクリックでブラウザを開く
 	let window_weak = app.borrow().window.downgrade();
@@ -5410,7 +5445,24 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 										));
 										Some(animation.texture().clone())
 									}
-									None => emoji_texture(item.id),
+									None => {
+										if (item.mimetype == "image/gif"
+											|| item.mimetype == "image/apng")
+											&& EMOJI_ANIMATION_CACHE.with(
+												|cache| {
+													cache
+														.borrow()
+														.contains_key(&item.id)
+												},
+											) == false
+										{
+											emoji_animation_request(
+												&app, item.id,
+											);
+											state.borrow_mut().missing += 1;
+										}
+										emoji_texture(item.id)
+									}
 								};
 								if texture.is_none()
 									&& emoji_image_cached(item.id).is_none()
@@ -5629,7 +5681,11 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 				let animated_list = std::mem::take(&mut borrowed.animated_list);
 				drop(borrowed);
 				let mut rest_list = Vec::new();
+				let mut seen = HashSet::new();
 				for (weak, id, name) in animated_list {
+					if seen.insert((weak.as_ptr() as usize, id)) == false {
+						continue;
+					}
 					let Some(picture) = weak.upgrade() else {
 						continue;
 					};
@@ -6216,6 +6272,29 @@ fn handle_job(app: &SharedApp, job: Job) {
 			let row_index_list: Vec<usize> = {
 				let mut borrowed = app.borrow_mut();
 				borrowed.emoji_image_fetching.remove(&emoji_id);
+				let token = format!(":{}:", emoji_id);
+				borrowed
+					.rows
+					.iter()
+					.enumerate()
+					.filter(|(_, row)| row.text.contains(&token))
+					.map(|(index, _)| index)
+					.collect()
+			};
+			for row_index in row_index_list {
+				refresh_message_body(app, row_index);
+			}
+		}
+		Job::EmojiAnimation(emoji_id, frames) => {
+			EMOJI_ANIMATION_FETCHING.with(|set| {
+				set.borrow_mut().remove(&emoji_id);
+			});
+			let animation = frames.map(build_emoji_animation);
+			EMOJI_ANIMATION_CACHE.with(|cache| {
+				cache.borrow_mut().insert(emoji_id, animation);
+			});
+			let row_index_list: Vec<usize> = {
+				let borrowed = app.borrow();
 				let token = format!(":{}:", emoji_id);
 				borrowed
 					.rows

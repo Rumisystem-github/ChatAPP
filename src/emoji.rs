@@ -14,6 +14,7 @@ pub struct EmojiInfo {
 	pub id: i64,
 	pub name: String,
 	pub url: String,
+	pub mimetype: String,
 }
 
 fn value_i64(value: Option<&Value>) -> Option<i64> {
@@ -28,6 +29,11 @@ fn emoji_from_value(value: &Value) -> Option<EmojiInfo> {
 		id: value_i64(value.get("ID"))?,
 		name: value.get("NAME")?.as_str()?.to_string(),
 		url: value.get("URL")?.as_str()?.to_string(),
+		mimetype: value
+			.get("MIMETYPE")
+			.and_then(|v| v.as_str())
+			.unwrap_or("")
+			.to_string(),
 	})
 }
 
