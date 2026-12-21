@@ -5361,8 +5361,8 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 		section_list: Vec<(String, Vec<emoji::EmojiInfo>)>,
 		//アニメーション中の絵文字(画像, ID, 名前)。名前が変わったら外す
 		animated_list: Vec<(glib::WeakRef<gtk::Picture>, i64, String)>,
-		//bind時に画像が無かった件数。再bindタイマーの判断用
-		missing: usize,
+		//ロード中の絵文字(画像, ID, 名前)。届いたら直接差し替える
+		pending_list: Vec<(glib::WeakRef<gtk::Picture>, i64, String)>,
 		loading: bool,
 	}
 	let state = Rc::new(RefCell::new(PickerState::default()));
@@ -5506,15 +5506,16 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 											emoji_animation_request(
 												&app, item.id,
 											);
-											state.borrow_mut().missing += 1;
 										}
 										emoji_texture(item.id)
 									}
 								};
-								if texture.is_none()
-									&& emoji_image_cached(item.id).is_none()
-								{
-									state.borrow_mut().missing += 1;
+								if texture.is_none() {
+									state.borrow_mut().pending_list.push((
+										picture.downgrade(),
+										item.id,
+										item.name.clone(),
+									));
 								}
 								match texture {
 									Some(texture) => {
@@ -5696,20 +5697,44 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 		});
 	}
 
-	//画像が届いたら再bindさせる(不足がある間だけ)
+	//画像が届いたら該当Pictureだけ直接差し替える。
+	//モデル全体をitems_changedするとスクロール位置が暴れるため
 	{
 		let state = state.clone();
 		let popover_weak = popover.downgrade();
-		let model = model.clone();
-		glib::timeout_add_local(Duration::from_millis(200), move || {
-			let popover = match popover_weak.upgrade() {
-				Some(popover) => popover,
-				None => return glib::ControlFlow::Break,
+		glib::timeout_add_local(Duration::from_millis(100), move || {
+			let Some(popover) = popover_weak.upgrade() else {
+				return glib::ControlFlow::Break;
 			};
-			if popover.is_visible() && state.borrow().missing > 0 {
-				state.borrow_mut().missing = 0;
-				let count = model.n_items();
-				model.items_changed(0, count, count);
+			if popover.is_visible() {
+				let pending_list =
+					std::mem::take(&mut state.borrow_mut().pending_list);
+				let mut rest_list = Vec::new();
+				let mut seen = HashSet::new();
+				for (weak, id, name) in pending_list {
+					let Some(picture) = weak.upgrade() else {
+						continue;
+					};
+					if picture.widget_name().as_str() != name
+						|| seen.insert((picture.as_ptr() as usize, id))
+							== false
+					{
+						continue;
+					}
+					if let Some(animation) = emoji_animation(id) {
+						picture.set_paintable(Some(animation.texture()));
+						state.borrow_mut().animated_list.push((
+							weak, id, name,
+						));
+					} else if let Some(texture) = emoji_texture(id) {
+						picture.set_paintable(Some(&texture));
+					} else if emoji_image_cached(id).is_some() {
+						//取得失敗は灰色四角のまま確定
+					} else {
+						rest_list.push((weak, id, name));
+					}
+				}
+				state.borrow_mut().pending_list.extend(rest_list);
 			}
 			glib::ControlFlow::Continue
 		});
