@@ -1198,7 +1198,7 @@ fn emoji_placeholder_texture() -> gdk::Texture {
 			EMOJI_DISPLAY_SIZE,
 		)
 		.expect("placeholder pixbuf");
-		pixbuf.fill(0x80808066);
+		pixbuf.fill(0x808080aa);
 		let texture = gdk::Texture::for_pixbuf(&pixbuf);
 		*borrowed = Some(texture.clone());
 		texture
@@ -1509,9 +1509,10 @@ fn render_message_body(
 								&emoji_placeholder_texture(),
 							);
 						} else {
-							buffer.insert(
+							//取得失敗も灰色四角で出す
+							buffer.insert_paintable(
 								&mut buffer.end_iter(),
-								&format!(":{}:", id),
+								&emoji_placeholder_texture(),
 							);
 						}
 					}
