@@ -1169,23 +1169,9 @@ fn emoji_texture(id: i64) -> Option<gdk::Texture> {
 	{
 		return texture;
 	}
-	let pixbuf = match emoji_image_cached(id) {
-		Some(pixbuf) => pixbuf,
-		None => {
-			let data = emoji::thumbnail_read(id)?;
-			use gdk_pixbuf::prelude::PixbufLoaderExt;
-			let loader =
-				scaled_pixbuf_loader(EMOJI_DISPLAY_SIZE, EMOJI_DISPLAY_SIZE);
-			if loader.write(&data).is_err() || loader.close().is_err() {
-				return None;
-			}
-			let pixbuf = loader.pixbuf();
-			EMOJI_IMAGE_CACHE.with(|cache| {
-				cache.borrow_mut().insert(id, pixbuf.clone());
-			});
-			pixbuf
-		}
-	};
+	//ファイル読みとデコードはGUIスレッドでやらない(スクロールが重くなる)。
+	//無ければNoneで、呼び出し側がensure_emoji_imageで裏取得する
+	let pixbuf = emoji_image_cached(id)?;
 	let texture = pixbuf.map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf));
 	EMOJI_TEXTURE_CACHE.with(|cache| {
 		cache.borrow_mut().insert(id, texture.clone());
@@ -1540,7 +1526,10 @@ fn render_message_body(
 //絵文字画像の取得を開始する(lookup→URLから画像)。
 //取得できたらJob::EmojiImageで戻り、該当行が再描画される
 fn ensure_emoji_image(app: &SharedApp, emoji_id: i64) {
-	let sender = {
+	thread_local! {
+		static QUEUE: RefCell<Option<Sender<i64>>> = RefCell::new(None);
+	}
+	{
 		let mut borrowed = app.borrow_mut();
 		if emoji_image_cached(emoji_id).is_some()
 			|| borrowed.emoji_image_fetching.contains(&emoji_id)
@@ -1548,19 +1537,44 @@ fn ensure_emoji_image(app: &SharedApp, emoji_id: i64) {
 			return;
 		}
 		borrowed.emoji_image_fetching.insert(emoji_id);
-		borrowed.job_sender.clone()
-	};
-	std::thread::spawn(move || {
-		//サムネイルPNG優先。無ければ原本(キャッシュ/取得)から作る
-		let data = emoji::ensure_thumbnail(emoji_id, None).or_else(|| {
-			let info = emoji::registry_by_id(emoji_id)
-				.or_else(|| emoji::lookup_by_id(emoji_id))?;
-			let data = net::http_get_url(&info.url)?;
-			emoji::image_cache_write(emoji_id, &data);
-			emoji::ensure_thumbnail(emoji_id, Some(&data)).or(Some(data))
-		});
-		let _ = sender.send(Job::EmojiImage(emoji_id, data));
+	}
+	//取得は4本のワーカーで回す。絵文字ごとにスレッドを
+	//起こすとスクロール時に大量発生して重くなるため
+	let queue = QUEUE.with(|queue| {
+		let mut borrowed = queue.borrow_mut();
+		if borrowed.is_none() {
+			let (sender, receiver) = channel::<i64>();
+			let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+			let job_sender = app.borrow().job_sender.clone();
+			for _ in 0..4 {
+				let receiver = receiver.clone();
+				let job_sender = job_sender.clone();
+				std::thread::spawn(move || loop {
+					let emoji_id = {
+						let locked = receiver.lock().unwrap();
+						locked.recv()
+					};
+					let Ok(emoji_id) = emoji_id else {
+						break;
+					};
+					//サムネイルPNG優先。無ければ原本(キャッシュ/取得)から作る
+					let data =
+						emoji::ensure_thumbnail(emoji_id, None).or_else(|| {
+							let info = emoji::registry_by_id(emoji_id)
+								.or_else(|| emoji::lookup_by_id(emoji_id))?;
+							let data = net::http_get_url(&info.url)?;
+							emoji::image_cache_write(emoji_id, &data);
+							emoji::ensure_thumbnail(emoji_id, Some(&data))
+								.or(Some(data))
+						});
+					let _ = job_sender.send(Job::EmojiImage(emoji_id, data));
+				});
+			}
+			*borrowed = Some(sender);
+		}
+		borrowed.clone().expect("queue")
 	});
+	let _ = queue.send(emoji_id);
 }
 
 //行の本文を再描画し、不足している絵文字の取得を開始する
