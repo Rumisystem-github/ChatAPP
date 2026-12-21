@@ -5,6 +5,7 @@
 //Windowsでダブルクリック起動したときにコンソール窓を出さない
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod db;
+mod emoji;
 mod plate;
 mod net;
 mod rsdf;
@@ -276,6 +277,7 @@ enum Job {
 	JoinRequestList(i64, ApiResult),
 	JoinDecision(ApiResult),
 	Profile(i64, Option<String>, Option<Vec<u8>>),
+	EmojiImage(i64, Option<Vec<u8>>),
 }
 
 #[derive(Clone)]
@@ -341,7 +343,8 @@ struct MessageRow {
 	separator: gtk::Label,
 	date_text: String,
 	head: gtk::Label,
-	body: gtk::Label,
+	body: gtk::TextView,
+	body_link_list: MessageLinkList,
 	file_list: Vec<AttachFile>,
 	file_box: gtk::Box,
 	icon: gtk::Image,
@@ -414,6 +417,7 @@ struct App {
 	//添付ファイル先頭バイトのキャッシュ(バイナリ16進数プレビュー用)
 	file_head_cache: HashMap<i64, Option<Vec<u8>>>,
 	file_head_fetching: HashSet<i64>,
+	emoji_image_fetching: HashSet<i64>,
 	self_icon: gtk::Image,
 	self_name: gtk::Label,
 	home_dm_entry: gtk::Entry,
@@ -1133,21 +1137,135 @@ fn url_display_text(url: &str) -> String {
 	)
 }
 
-fn build_message_markup(text: &str) -> String {
-	let mut out = String::new();
-	let mut pos = 0;
-	while let Some((start, end)) = find_url(text, pos) {
-		out.push_str(&glib::markup_escape_text(&text[pos..start]));
-		let url = &text[start..end];
-		out.push_str(&format!(
-			"<a href=\"{}\">{}</a>",
-			glib::markup_escape_text(url),
-			glib::markup_escape_text(&url_display_text(url))
-		));
-		pos = end;
+//本文中のリンク範囲(開始offset, 終了offset, URL)
+type MessageLinkList = Rc<RefCell<Vec<(i32, i32, String)>>>;
+
+//本文中の絵文字表示サイズ
+const EMOJI_DISPLAY_SIZE: i32 = 28;
+
+//絵文字画像のキャッシュ(絵文字ID→28px Pixbuf。失敗はNoneで覚える)。
+//GUIスレッド専用なのでthread_localに置く
+thread_local! {
+	static EMOJI_IMAGE_CACHE: RefCell<HashMap<i64, Option<gdk_pixbuf::Pixbuf>>> =
+		RefCell::new(HashMap::new());
+}
+
+fn emoji_image_cached(id: i64) -> Option<Option<gdk_pixbuf::Pixbuf>> {
+	EMOJI_IMAGE_CACHE.with(|cache| cache.borrow().get(&id).cloned())
+}
+
+//メッセージ本文をTextViewへ描く。:ID:は絵文字画像に置き換え、
+//まだ取得できていない分は:ID:のまま出して取得を開始する。
+//戻り値は取得が必要な絵文字ID一覧
+fn render_message_body(
+	body: &gtk::TextView,
+	link_list: &MessageLinkList,
+	text: &str,
+) -> Vec<i64> {
+	let buffer = body.buffer();
+	buffer.set_text("");
+	//リンク用タグ(無ければ作る)
+	let tag_table = buffer.tag_table();
+	let link_tag = match tag_table.lookup("message-link") {
+		Some(tag) => tag,
+		None => {
+			let tag = gtk::TextTag::new(Some("message-link"));
+			tag.set_foreground(Some("#1a5fb4"));
+			tag.set_underline(pango::Underline::Single);
+			tag_table.add(&tag);
+			tag
+		}
+	};
+	let mut missing_list = Vec::new();
+	let mut links: Vec<(i32, i32, String)> = Vec::new();
+	for segment in emoji::split_display_segments(text) {
+		match segment {
+			emoji::Segment::Text(segment_text) => {
+				//URL部分だけリンクタグを付ける
+				let mut pos = 0;
+				while let Some((start, end)) = find_url(&segment_text, pos) {
+					if start > pos {
+						buffer.insert(&mut buffer.end_iter(), &segment_text[pos..start]);
+					}
+					let url = &segment_text[start..end];
+					let display = url_display_text(url);
+					let link_start = buffer.end_iter().offset();
+					buffer.insert(&mut buffer.end_iter(), &display);
+					let link_end = buffer.end_iter().offset();
+					buffer.apply_tag(
+						&link_tag,
+						&buffer.iter_at_offset(link_start),
+						&buffer.iter_at_offset(link_end),
+					);
+					links.push((link_start, link_end, url.to_string()));
+					pos = end;
+				}
+				if pos < segment_text.len() {
+					buffer.insert(&mut buffer.end_iter(), &segment_text[pos..]);
+				}
+			}
+			emoji::Segment::Emoji(id) => {
+				match emoji_image_cached(id) {
+					Some(Some(pixbuf)) => {
+						buffer.insert_paintable(
+							&mut buffer.end_iter(),
+							&gdk::Texture::for_pixbuf(&pixbuf),
+						);
+					}
+					cached => {
+						if cached.is_none() {
+							missing_list.push(id);
+						}
+						buffer.insert(
+							&mut buffer.end_iter(),
+							&format!(":{}:", id),
+						);
+					}
+				}
+			}
+		}
 	}
-	out.push_str(&glib::markup_escape_text(&text[pos..]));
-	out
+	*link_list.borrow_mut() = links;
+	missing_list
+}
+
+//絵文字画像の取得を開始する(lookup→URLから画像)。
+//取得できたらJob::EmojiImageで戻り、該当行が再描画される
+fn ensure_emoji_image(app: &SharedApp, emoji_id: i64) {
+	let sender = {
+		let mut borrowed = app.borrow_mut();
+		if emoji_image_cached(emoji_id).is_some()
+			|| borrowed.emoji_image_fetching.contains(&emoji_id)
+		{
+			return;
+		}
+		borrowed.emoji_image_fetching.insert(emoji_id);
+		borrowed.job_sender.clone()
+	};
+	std::thread::spawn(move || {
+		let data = emoji::lookup_by_id(emoji_id)
+			.and_then(|info| net::http_get_url(&info.url));
+		let _ = sender.send(Job::EmojiImage(emoji_id, data));
+	});
+}
+
+//行の本文を再描画し、不足している絵文字の取得を開始する
+fn refresh_message_body(app: &SharedApp, row_index: usize) {
+	let (body, link_list, text) = {
+		let borrowed = app.borrow();
+		match borrowed.rows.get(row_index) {
+			Some(row) => (
+				row.body.clone(),
+				row.body_link_list.clone(),
+				row.text.clone(),
+			),
+			None => return,
+		}
+	};
+	let missing_list = render_message_body(&body, &link_list, &text);
+	for id in missing_list {
+		ensure_emoji_image(app, id);
+	}
 }
 
 //---------- アイコン ----------
@@ -2796,42 +2914,50 @@ fn make_message_row(
 	head.set_halign(gtk::Align::Start);
 	head.set_ellipsize(pango::EllipsizeMode::End);
 	make_label_selectable(&head, app);
-	let body = gtk::Label::new(None);
-	body.set_wrap(true);
+	//本文はTextView。:ID:絵文字を画像として文章中へ入れるため。
+	//編集不可・カーソルなしで、選択とコピーはできる
+	let body = gtk::TextView::new();
+	body.set_widget_name("message-body");
+	body.set_editable(false);
+	body.set_cursor_visible(false);
 	//空白の無い長文・長いURLでも途中で折り返す
-	body.set_wrap_mode(pango::WrapMode::WordChar);
-	make_label_selectable(&body, app);
-	set_selectable_label_markup(&body, &build_message_markup(text));
-	body.set_halign(gtk::Align::Start);
+	body.set_wrap_mode(gtk::WrapMode::WordChar);
+	body.set_hexpand(true);
+	let body_link_list: MessageLinkList =
+		Rc::new(RefCell::new(Vec::new()));
+	let missing_list = render_message_body(&body, &body_link_list, text);
+	for id in missing_list {
+		ensure_emoji_image(app, id);
+	}
+	//リンク部分のクリックでブラウザを開く
 	let window_weak = app.borrow().window.downgrade();
-	body.connect_activate_link(move |_, uri| {
-		if let Some(window) = window_weak.upgrade() {
-			gtk::show_uri(Some(&window), uri, gdk::CURRENT_TIME);
+	let link_list_click = body_link_list.clone();
+	let body_click = gtk::GestureClick::new();
+	let body_weak = body.downgrade();
+	body_click.connect_released(move |_, _, x, y| {
+		let body = match body_weak.upgrade() {
+			Some(body) => body,
+			None => return,
+		};
+		//選択中(ドラッグで選択した直後)は開かない
+		if body.buffer().selection_bounds().is_some() {
+			return;
 		}
-		glib::Propagation::Stop
-	});
-	//コピー時はデコード表示URLを元へ戻すため、元本文を保持する
-	let original_text = text.to_string();
-	body.connect_copy_clipboard(move |label| {
-		if let Some((start, end)) = label.selection_bounds() {
-			let displayed = label.text().to_string();
-			let selected: String = displayed
-				.chars()
-				.skip(start as usize)
-				.take((end - start) as usize)
-				.collect();
-			let mut restored = selected.clone();
-			let mut pos = 0;
-			while let Some((url_start, url_end)) = find_url(&original_text, pos) {
-				let url = &original_text[url_start..url_end];
-				restored = restored.replace(&url_display_text(url), url);
-				pos = url_end;
-			}
-			if restored != selected {
-				label.clipboard().set_text(&restored);
+		let (buffer_x, buffer_y) =
+			body.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+		if let Some(iter) = body.iter_at_location(buffer_x, buffer_y) {
+			let offset = iter.offset();
+			for (start, end, url) in link_list_click.borrow().iter() {
+				if offset >= *start && offset < *end {
+					if let Some(window) = window_weak.upgrade() {
+						gtk::show_uri(Some(&window), url, gdk::CURRENT_TIME);
+					}
+					break;
+				}
 			}
 		}
 	});
+	body.add_controller(body_click);
 	if text.is_empty() {
 		body.set_visible(false);
 	}
@@ -2932,6 +3058,7 @@ fn make_message_row(
 		date_text: row_date_text(create_at, dummy_token),
 		head,
 		body,
+		body_link_list,
 		file_list,
 		file_box,
 		icon,
@@ -4079,6 +4206,8 @@ fn on_send(app: &SharedApp) {
 	let token = add_dummy_message(app, room_id, &text, &file_name_list);
 	let progress_sender = app.borrow().job_sender.clone();
 	spawn_job(app, move |config, auth| {
+		//送信時に:名前:をlookupして:ID:へ置換する(無い名前はそのまま)
+		let text = emoji::convert_for_send(&text);
 		let result = if file_list.is_empty() {
 			chat_api(
 				config,
@@ -4127,7 +4256,7 @@ fn start_edit_patch(
 		{
 			row.edit_pending = true;
 			row.text = edited_text.clone();
-			set_selectable_label_markup(&row.body, &build_message_markup(&edited_text));
+			let _ = render_message_body(&row.body, &row.body_link_list, &edited_text);
 			row.row.set_opacity(0.45);
 		}
 		let row_index = borrowed
@@ -4140,6 +4269,7 @@ fn start_edit_patch(
 		}
 	}
 	spawn_job(app, move |config, auth| {
+		let send_text = emoji::convert_for_send(&edited_text);
 		Job::Edit(
 			room_id,
 			message_id,
@@ -4150,7 +4280,7 @@ fn start_edit_patch(
 				auth,
 				"PATCH",
 				&format!("/api/room/{}/message/{}", room_id, message_id),
-				Some(net::dict_of(vec![("TEXT", Value::String(edited_text))])),
+				Some(net::dict_of(vec![("TEXT", Value::String(send_text))])),
 			),
 		)
 	});
@@ -4442,7 +4572,7 @@ fn commit_editing(app: &SharedApp) {
 					.find(|r| r.dummy_token == dummy_token)
 				{
 					row.text = edited_text.clone();
-					set_selectable_label_markup(&row.body, &build_message_markup(&edited_text));
+					let _ = render_message_body(&row.body, &row.body_link_list, &edited_text);
 					let head = "送信中・編集保留…".to_string();
 					set_selectable_label_text(&row.head, &head);
 				}
@@ -4550,7 +4680,7 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 					for row in borrowed.rows.iter_mut() {
 						if row.dummy_token == 0 && row.message_id == message_id {
 							row.text = new_text.clone();
-							set_selectable_label_markup(&row.body, &build_message_markup(&new_text));
+							let _ = render_message_body(&row.body, &row.body_link_list, &new_text);
 							row.edit_pending = false;
 							row.row.set_opacity(1.0);
 							found = true;
@@ -4860,6 +4990,247 @@ fn select_group(app: &SharedApp, group_id: i64) {
 }
 
 //入力欄の+ボタンのメニュー。グループバーの+(グループ作成等)とは別に作る
+//絵文字ピッカー。カテゴリを選んで絵文字をクリックすると
+//入力欄のカーソル位置へ:名前:を入れる
+fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
+	use std::sync::mpsc::channel;
+	#[derive(Default)]
+	struct PickerState {
+		category_list: Vec<(i64, String)>,
+		item_list: Vec<emoji::EmojiInfo>,
+		button_list: Vec<(i64, gtk::Button)>,
+		loading: bool,
+	}
+	let state = Rc::new(RefCell::new(PickerState::default()));
+	let popover = gtk::Popover::new();
+	popover.set_parent(button);
+	let vbox = gtk::Box::new(gtk::Orientation::Vertical, 6);
+	vbox.set_margin_start(8);
+	vbox.set_margin_end(8);
+	vbox.set_margin_top(8);
+	vbox.set_margin_bottom(8);
+	let search = gtk::Entry::new();
+	search.set_placeholder_text(Some("絵文字名で検索"));
+	let category_dropdown = gtk::DropDown::new(
+		Some(gtk::StringList::new(&["読み込み中…"])),
+		None::<gtk::Expression>,
+	);
+	let flow = gtk::FlowBox::new();
+	flow.set_max_children_per_line(8);
+	flow.set_min_children_per_line(8);
+	flow.set_selection_mode(gtk::SelectionMode::None);
+	flow.set_homogeneous(true);
+	let scroll = gtk::ScrolledWindow::new();
+	scroll.set_min_content_width(380);
+	scroll.set_min_content_height(300);
+	scroll.set_max_content_height(300);
+	scroll.set_child(Some(&flow));
+	let status = gtk::Label::new(Some("読み込み中…"));
+	status.set_halign(gtk::Align::Start);
+	pack_start(&vbox, &search, false, false, 0);
+	pack_start(&vbox, &category_dropdown, false, false, 0);
+	pack_start(&vbox, &scroll, true, true, 0);
+	pack_start(&vbox, &status, false, false, 0);
+	popover.set_child(Some(&vbox));
+
+	//表示中のアイテムを検索語で絞って並べ直す(最大120件)
+	let render_items: Rc<dyn Fn()> = {
+		let app = app.clone();
+		let state = state.clone();
+		let flow = flow.clone();
+		let search = search.clone();
+		let status = status.clone();
+		let popover = popover.clone();
+		Rc::new(move || {
+			while let Some(child) = flow.first_child() {
+				flow.remove(&child);
+			}
+			let query = search.text().to_string().to_lowercase();
+			let mut shown_list: Vec<emoji::EmojiInfo> = Vec::new();
+			let total = {
+				let borrowed = state.borrow();
+				let mut total = 0;
+				for item in &borrowed.item_list {
+					if query.is_empty()
+						|| item.name.to_lowercase().contains(&query)
+					{
+						total += 1;
+						if shown_list.len() < 120 {
+							shown_list.push(item.clone());
+						}
+					}
+				}
+				total
+			};
+			let mut button_list = Vec::new();
+			for item in shown_list {
+				let item_button = gtk::Button::new();
+				item_button.set_tooltip_text(Some(&item.name));
+				item_button.set_size_request(44, 44);
+				match emoji_image_cached(item.id) {
+					Some(Some(pixbuf)) => {
+						item_button.set_child(Some(&make_icon_image(&pixbuf)));
+					}
+					_ => {
+						let label = gtk::Label::new(Some(&item.name));
+						label.set_ellipsize(pango::EllipsizeMode::End);
+						label.set_max_width_chars(6);
+						item_button.set_child(Some(&label));
+						ensure_emoji_image(&app, item.id);
+					}
+				}
+				let app_insert = app.clone();
+				let popover_insert = popover.clone();
+				let name = item.name.clone();
+				item_button.connect_clicked(move |_| {
+					let entry = app_insert.borrow().entry.clone();
+					entry
+						.buffer()
+						.insert_at_cursor(&format!(":{}:", name));
+					popover_insert.popdown();
+					entry.grab_focus();
+				});
+				flow.insert(&item_button, -1);
+				button_list.push((item.id, item_button));
+			}
+			state.borrow_mut().button_list = button_list;
+			if state.borrow().loading {
+				status.set_text("読み込み中…");
+			} else if total > 120 {
+				status.set_text(&format!(
+					"{}件中120件を表示中。検索で絞ってね",
+					total
+				));
+			} else {
+				status.set_text(&format!("{}件", total));
+			}
+		})
+	};
+
+	//カテゴリのアイテム取得
+	let fetch_items: Rc<dyn Fn(i64)> = {
+		let state = state.clone();
+		let render_items = render_items.clone();
+		let (sender, receiver) = channel::<Vec<emoji::EmojiInfo>>();
+		let receiver = Rc::new(RefCell::new(receiver));
+		{
+			let state = state.clone();
+			let render_items = render_items.clone();
+			let popover_weak = popover.downgrade();
+			glib::timeout_add_local(Duration::from_millis(50), move || {
+				if popover_weak.upgrade().is_none() {
+					return glib::ControlFlow::Break;
+				}
+				let mut received = None;
+				while let Ok(list) = receiver.borrow().try_recv() {
+					received = Some(list);
+				}
+				if let Some(list) = received {
+					{
+						let mut borrowed = state.borrow_mut();
+						borrowed.item_list = list;
+						borrowed.loading = false;
+					}
+					render_items();
+				}
+				glib::ControlFlow::Continue
+			});
+		}
+		Rc::new(move |category_id| {
+			state.borrow_mut().loading = true;
+			render_items();
+			let sender = sender.clone();
+			std::thread::spawn(move || {
+				let _ = sender.send(emoji::category_items(category_id));
+			});
+		})
+	};
+
+	//カテゴリ選択でアイテムを取り直す
+	{
+		let state = state.clone();
+		let fetch_items = fetch_items.clone();
+		category_dropdown.connect_selected_notify(move |dropdown| {
+			let index = dropdown.selected() as usize;
+			let category_id = state
+				.borrow()
+				.category_list
+				.get(index)
+				.map(|(id, _)| *id);
+			if let Some(category_id) = category_id {
+				fetch_items(category_id);
+			}
+		});
+	}
+	{
+		let render_items = render_items.clone();
+		search.connect_changed(move |_| render_items());
+	}
+
+	//カテゴリ一覧の取得
+	{
+		let (sender, receiver) = channel::<Vec<(i64, String)>>();
+		std::thread::spawn(move || {
+			let _ = sender.send(emoji::category_list());
+		});
+		let state = state.clone();
+		let category_dropdown = category_dropdown.clone();
+		let fetch_items = fetch_items.clone();
+		let status = status.clone();
+		glib::timeout_add_local(Duration::from_millis(50), move || {
+			match receiver.try_recv() {
+				Ok(list) => {
+					if list.is_empty() {
+						status.set_text("絵文字サーバーへ接続できませんでした");
+						return glib::ControlFlow::Break;
+					}
+					let name_list: Vec<&str> =
+						list.iter().map(|(_, name)| name.as_str()).collect();
+					category_dropdown
+						.set_model(Some(&gtk::StringList::new(&name_list)));
+					let first_id = list[0].0;
+					state.borrow_mut().category_list = list;
+					fetch_items(first_id);
+					glib::ControlFlow::Break
+				}
+				Err(std::sync::mpsc::TryRecvError::Empty) => {
+					glib::ControlFlow::Continue
+				}
+				Err(_) => glib::ControlFlow::Break,
+			}
+		});
+	}
+
+	//画像が届いたボタンから順に画像へ差し替える
+	{
+		let state = state.clone();
+		let popover_weak = popover.downgrade();
+		glib::timeout_add_local(Duration::from_millis(100), move || {
+			let popover = match popover_weak.upgrade() {
+				Some(popover) => popover,
+				None => return glib::ControlFlow::Break,
+			};
+			if popover.is_visible() == false {
+				return glib::ControlFlow::Continue;
+			}
+			for (id, item_button) in &state.borrow().button_list {
+				if let Some(Some(pixbuf)) = emoji_image_cached(*id) {
+					let already_image = item_button
+						.child()
+						.map(|child| child.is::<gtk::Image>())
+						.unwrap_or(false);
+					if already_image == false {
+						item_button.set_child(Some(&make_icon_image(&pixbuf)));
+					}
+				}
+			}
+			glib::ControlFlow::Continue
+		});
+	}
+
+	popover.popup();
+}
+
 fn show_entry_plus_menu(app: &SharedApp, button: &gtk::Button) {
 	let app_attach = app.clone();
 	show_popover_menu(
@@ -5403,6 +5774,36 @@ fn handle_job(app: &SharedApp, job: Job) {
 				schedule_scroll_anchor_restore(app, generation);
 			}
 		}
+		Job::EmojiImage(emoji_id, data) => {
+			let pixbuf = data.and_then(|data| {
+				use gdk_pixbuf::prelude::PixbufLoaderExt;
+				let loader =
+					scaled_pixbuf_loader(EMOJI_DISPLAY_SIZE, EMOJI_DISPLAY_SIZE);
+				if loader.write(&data).is_ok() && loader.close().is_ok() {
+					loader.pixbuf()
+				} else {
+					None
+				}
+			});
+			EMOJI_IMAGE_CACHE.with(|cache| {
+				cache.borrow_mut().insert(emoji_id, pixbuf);
+			});
+			let row_index_list: Vec<usize> = {
+				let mut borrowed = app.borrow_mut();
+				borrowed.emoji_image_fetching.remove(&emoji_id);
+				let token = format!(":{}:", emoji_id);
+				borrowed
+					.rows
+					.iter()
+					.enumerate()
+					.filter(|(_, row)| row.text.contains(&token))
+					.map(|(index, _)| index)
+					.collect()
+			};
+			for row_index in row_index_list {
+				refresh_message_body(app, row_index);
+			}
+		}
 		Job::Send(token, file_list, result) => match result {
 			Ok(root) => {
 				if let Some(message_id) = value_i64(root.get("ID")) {
@@ -5481,7 +5882,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 					for row in borrowed.rows.iter_mut() {
 						if row.dummy_token == 0 && row.message_id == message_id {
 							row.text = original_text.clone();
-							set_selectable_label_markup(&row.body, &build_message_markup(&original_text));
+							let _ = render_message_body(&row.body, &row.body_link_list, &original_text);
 							row.edit_pending = false;
 							row.row.set_opacity(1.0);
 						}
@@ -7493,7 +7894,11 @@ fn build_ui_and_run(
 	let send_button = gtk::Button::with_label("送信");
 	send_button.set_valign(gtk::Align::End);
 	plus_button.set_valign(gtk::Align::End);
+	let emoji_button = gtk::Button::with_label("😀");
+	emoji_button.set_tooltip_text(Some("絵文字ピッカー"));
+	emoji_button.set_valign(gtk::Align::End);
 	pack_start(&entry_hbox, &plus_button, false, false, 0);
+	pack_start(&entry_hbox, &emoji_button, false, false, 0);
 	pack_start(&entry_hbox, &entry_scroll, true, true, 0);
 	pack_start(&entry_hbox, &send_button, false, false, 0);
 	//送信待ちの添付ファイル表示バー(入力欄の上)
@@ -7568,6 +7973,7 @@ fn build_ui_and_run(
 		file_image_fetching: HashSet::new(),
 		file_head_cache: HashMap::new(),
 		file_head_fetching: HashSet::new(),
+		emoji_image_fetching: HashSet::new(),
 		self_icon,
 		self_name,
 		home_dm_entry: home_dm_entry.clone(),
@@ -7631,9 +8037,11 @@ fn build_ui_and_run(
 				let press = (event.time(), x as i32, y as i32);
 				if borrowed.selection_label_press.get() != press {
 					for row in &borrowed.rows {
-						for label in [&row.separator, &row.head, &row.body] {
+						for label in [&row.separator, &row.head] {
 							clear_label_selection(label);
 						}
+						let buffer = row.body.buffer();
+						buffer.place_cursor(&buffer.start_iter());
 					}
 				}
 			}
@@ -7668,6 +8076,36 @@ fn build_ui_and_run(
 	});
 	let app_plus = app.clone();
 	plus_button.connect_clicked(move |button| show_entry_plus_menu(&app_plus, button));
+	let app_emoji = app.clone();
+	emoji_button.connect_clicked(move |button| show_emoji_picker(&app_emoji, button));
+	//入力されたUnicode絵文字を:名前:へ変換する(IME変換中は触らない)
+	{
+		let converting = Rc::new(Cell::new(false));
+		let preedit_active = app.borrow().entry_preedit_active.clone();
+		entry.buffer().connect_changed(move |buffer| {
+			if converting.get() || preedit_active.get() {
+				return;
+			}
+			let text = buffer
+				.text(&buffer.start_iter(), &buffer.end_iter(), false)
+				.to_string();
+			let converted = emoji::convert_unicode_to_name(&text);
+			if converted == text {
+				return;
+			}
+			let cursor_offset = buffer
+				.iter_at_mark(&buffer.get_insert())
+				.offset()
+				.max(0) as usize;
+			let prefix: String = text.chars().take(cursor_offset).collect();
+			let new_cursor =
+				emoji::convert_unicode_to_name(&prefix).chars().count() as i32;
+			converting.set(true);
+			buffer.set_text(&converted);
+			buffer.place_cursor(&buffer.iter_at_offset(new_cursor));
+			converting.set(false);
+		});
+	}
 	let app_left_menu = app.clone();
 	left_menu_button.connect_clicked(move |button| {
 		show_left_header_menu(&app_left_menu, button)
