@@ -4996,16 +4996,20 @@ fn select_group(app: &SharedApp, group_id: i64) {
 }
 
 //入力欄の+ボタンのメニュー。グループバーの+(グループ作成等)とは別に作る
-//絵文字ピッカー。カテゴリを選んで絵文字をクリックすると
-//入力欄のカーソル位置へ:名前:を入れる
+//絵文字ピッカー。カテゴリ名→水平線→絵文字の並びをスクロール一覧に
+//繰り返し、絵文字をクリックすると入力欄のカーソル位置へ:名前:を入れる。
+//ボタンは背景なしで、画像サイズに合わせて左上から順に並べる
 fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	use std::sync::mpsc::channel;
 	#[derive(Default)]
 	struct PickerState {
-		category_list: Vec<(i64, String)>,
-		item_list: Vec<emoji::EmojiInfo>,
+		//(カテゴリ名, そのカテゴリの絵文字)
+		section_list: Vec<(String, Vec<emoji::EmojiInfo>)>,
+		//画像未差し替えのボタン(差し替え済み・失敗は外す)
 		button_list: Vec<(i64, gtk::Button)>,
 		loading: bool,
+		//検索等で描き直すたびに増やし、古い分割描画を止める
+		generation: u64,
 	}
 	let state = Rc::new(RefCell::new(PickerState::default()));
 	let popover = gtk::Popover::new();
@@ -5017,205 +5021,202 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	vbox.set_margin_bottom(8);
 	let search = gtk::Entry::new();
 	search.set_placeholder_text(Some("絵文字名で検索"));
-	let category_dropdown = gtk::DropDown::new(
-		Some(gtk::StringList::new(&["読み込み中…"])),
-		None::<gtk::Expression>,
-	);
-	let flow = gtk::FlowBox::new();
-	flow.set_max_children_per_line(8);
-	flow.set_min_children_per_line(8);
-	flow.set_selection_mode(gtk::SelectionMode::None);
-	flow.set_homogeneous(true);
+	//カテゴリの節を縦に積む箱。スクロールはこれ全体にかける
+	let section_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
 	let scroll = gtk::ScrolledWindow::new();
 	scroll.set_min_content_width(380);
 	scroll.set_min_content_height(300);
 	scroll.set_max_content_height(300);
-	scroll.set_child(Some(&flow));
+	scroll.set_child(Some(&section_box));
 	let status = gtk::Label::new(Some("読み込み中…"));
 	status.set_halign(gtk::Align::Start);
 	pack_start(&vbox, &search, false, false, 0);
-	pack_start(&vbox, &category_dropdown, false, false, 0);
 	pack_start(&vbox, &scroll, true, true, 0);
 	pack_start(&vbox, &status, false, false, 0);
 	popover.set_child(Some(&vbox));
 
-	//表示中のアイテムを検索語で絞って並べ直す(最大120件)
-	let render_items: Rc<dyn Fn()> = {
+	//絵文字1個分のボタン。背景なし・画像サイズぴったり
+	let make_button: Rc<dyn Fn(&emoji::EmojiInfo) -> gtk::Button> = {
 		let app = app.clone();
 		let state = state.clone();
-		let flow = flow.clone();
+		let popover = popover.clone();
+		Rc::new(move |item| {
+			let item_button = gtk::Button::new();
+			item_button.add_css_class("emoji-picker-item");
+			item_button.set_has_frame(false);
+			item_button.set_tooltip_text(Some(&item.name));
+			match emoji_image_cached(item.id) {
+				Some(Some(pixbuf)) => {
+					item_button.set_child(Some(&make_icon_image(&pixbuf)));
+				}
+				_ => {
+					//画像が届くまでは画像と同じ大きさの空枠で場所を取る
+					let placeholder = gtk::Image::new();
+					placeholder.set_pixel_size(EMOJI_DISPLAY_SIZE);
+					placeholder.set_size_request(
+						EMOJI_DISPLAY_SIZE,
+						EMOJI_DISPLAY_SIZE,
+					);
+					item_button.set_child(Some(&placeholder));
+					ensure_emoji_image(&app, item.id);
+					state
+						.borrow_mut()
+						.button_list
+						.push((item.id, item_button.clone()));
+				}
+			}
+			let app_insert = app.clone();
+			let popover_insert = popover.clone();
+			let name = item.name.clone();
+			item_button.connect_clicked(move |_| {
+				let entry = app_insert.borrow().entry.clone();
+				entry
+					.buffer()
+					.insert_at_cursor(&format!(":{}:", name));
+				popover_insert.popdown();
+				entry.grab_focus();
+			});
+			item_button
+		})
+	};
+
+	//全カテゴリを検索語で絞って節ごとに並べ直す。
+	//絵文字は数千件あるので、ボタン生成は少しずつ分割して
+	//UIを固まらせない(検索し直したら古い分は捨てる)
+	let render_items: Rc<dyn Fn()> = {
+		let state = state.clone();
+		let section_box = section_box.clone();
 		let search = search.clone();
 		let status = status.clone();
 		let popover = popover.clone();
+		let make_button = make_button.clone();
 		Rc::new(move || {
-			while let Some(child) = flow.first_child() {
-				flow.remove(&child);
+			while let Some(child) = section_box.first_child() {
+				section_box.remove(&child);
 			}
-			let query = search.text().to_string().to_lowercase();
-			let mut shown_list: Vec<emoji::EmojiInfo> = Vec::new();
-			let total = {
-				let borrowed = state.borrow();
-				let mut total = 0;
-				for item in &borrowed.item_list {
-					if query.is_empty()
-						|| item.name.to_lowercase().contains(&query)
-					{
-						total += 1;
-						if shown_list.len() < 120 {
-							shown_list.push(item.clone());
-						}
-					}
-				}
-				total
+			let generation = {
+				let mut borrowed = state.borrow_mut();
+				borrowed.generation += 1;
+				borrowed.button_list.clear();
+				borrowed.generation
 			};
-			let mut button_list = Vec::new();
-			for item in shown_list {
-				let item_button = gtk::Button::new();
-				item_button.set_tooltip_text(Some(&item.name));
-				item_button.set_size_request(44, 44);
-				match emoji_image_cached(item.id) {
-					Some(Some(pixbuf)) => {
-						item_button.set_child(Some(&make_icon_image(&pixbuf)));
+			let query = search.text().to_string().to_lowercase();
+			//節の見出しと水平線は先に全部置き、絵文字だけ後から流し込む
+			let mut queue: std::collections::VecDeque<(
+				gtk::FlowBox,
+				emoji::EmojiInfo,
+			)> = std::collections::VecDeque::new();
+			{
+				let borrowed = state.borrow();
+				for (category_name, item_list) in &borrowed.section_list {
+					let shown_list: Vec<&emoji::EmojiInfo> = item_list
+						.iter()
+						.filter(|item| {
+							query.is_empty()
+								|| item.name.to_lowercase().contains(&query)
+						})
+						.collect();
+					if shown_list.is_empty() {
+						continue;
 					}
-					_ => {
-						let label = gtk::Label::new(Some(&item.name));
-						label.set_ellipsize(pango::EllipsizeMode::End);
-						label.set_max_width_chars(6);
-						item_button.set_child(Some(&label));
-						ensure_emoji_image(&app, item.id);
+					let header = gtk::Label::new(Some(category_name));
+					header.add_css_class("emoji-picker-category");
+					header.set_halign(gtk::Align::Start);
+					header.set_margin_top(6);
+					pack_start(&section_box, &header, false, false, 0);
+					let separator =
+						gtk::Separator::new(gtk::Orientation::Horizontal);
+					pack_start(&section_box, &separator, false, false, 0);
+					//画像サイズに合わせて左上から順に詰める。
+					//homogeneousを切ってボタン本来の大きさで並べる
+					let flow = gtk::FlowBox::new();
+					flow.set_homogeneous(false);
+					flow.set_min_children_per_line(1);
+					flow.set_max_children_per_line(32);
+					flow.set_column_spacing(2);
+					flow.set_row_spacing(2);
+					flow.set_selection_mode(gtk::SelectionMode::None);
+					flow.set_valign(gtk::Align::Start);
+					pack_start(&section_box, &flow, false, false, 0);
+					for item in shown_list {
+						queue.push_back((flow.clone(), item.clone()));
 					}
 				}
-				let app_insert = app.clone();
-				let popover_insert = popover.clone();
-				let name = item.name.clone();
-				item_button.connect_clicked(move |_| {
-					let entry = app_insert.borrow().entry.clone();
-					entry
-						.buffer()
-						.insert_at_cursor(&format!(":{}:", name));
-					popover_insert.popdown();
-					entry.grab_focus();
-				});
-				flow.insert(&item_button, -1);
-				button_list.push((item.id, item_button));
 			}
-			state.borrow_mut().button_list = button_list;
+			let total = queue.len();
 			if state.borrow().loading {
 				status.set_text("読み込み中…");
-			} else if total > 120 {
-				status.set_text(&format!(
-					"{}件中120件を表示中。検索で絞ってね",
-					total
-				));
 			} else {
 				status.set_text(&format!("{}件", total));
 			}
-		})
-	};
-
-	//カテゴリのアイテム取得
-	let fetch_items: Rc<dyn Fn(i64)> = {
-		let state = state.clone();
-		let render_items = render_items.clone();
-		let (sender, receiver) = channel::<Vec<emoji::EmojiInfo>>();
-		let receiver = Rc::new(RefCell::new(receiver));
-		{
-			let state = state.clone();
-			let render_items = render_items.clone();
+			if queue.is_empty() {
+				return;
+			}
+			let queue = Rc::new(RefCell::new(queue));
 			let popover_weak = popover.downgrade();
-			glib::timeout_add_local(Duration::from_millis(50), move || {
-				if popover_weak.upgrade().is_none() {
+			let state = state.clone();
+			let make_button = make_button.clone();
+			glib::timeout_add_local(Duration::from_millis(16), move || {
+				if popover_weak.upgrade().is_none()
+					|| state.borrow().generation != generation
+				{
 					return glib::ControlFlow::Break;
 				}
-				let mut received = None;
-				while let Ok(list) = receiver.borrow().try_recv() {
-					received = Some(list);
-				}
-				if let Some(list) = received {
-					{
-						let mut borrowed = state.borrow_mut();
-						borrowed.item_list = list;
-						borrowed.loading = false;
+				let mut queue = queue.borrow_mut();
+				for _ in 0..200 {
+					match queue.pop_front() {
+						Some((flow, item)) => {
+							flow.insert(&make_button(&item), -1);
+						}
+						None => return glib::ControlFlow::Break,
 					}
-					render_items();
 				}
 				glib::ControlFlow::Continue
 			});
-		}
-		Rc::new(move |category_id| {
-			if emoji::registry_loaded() {
-				state.borrow_mut().item_list =
-					emoji::registry_category_items(category_id);
-				state.borrow_mut().loading = false;
-				render_items();
-				return;
-			}
-			state.borrow_mut().loading = true;
-			render_items();
-			let sender = sender.clone();
-			std::thread::spawn(move || {
-				let _ = sender.send(emoji::category_items(category_id));
-			});
 		})
 	};
 
-	//カテゴリ選択でアイテムを取り直す
-	{
-		let state = state.clone();
-		let fetch_items = fetch_items.clone();
-		category_dropdown.connect_selected_notify(move |dropdown| {
-			let index = dropdown.selected() as usize;
-			let category_id = state
-				.borrow()
-				.category_list
-				.get(index)
-				.map(|(id, _)| *id);
-			if let Some(category_id) = category_id {
-				fetch_items(category_id);
-			}
-		});
-	}
 	{
 		let render_items = render_items.clone();
 		search.connect_changed(move |_| render_items());
 	}
 
-	//カテゴリ一覧の取得(起動時に取得済みならそれを使う)
+	//カテゴリと絵文字の一覧取得(起動時に取得済みならそれを使う)
 	if emoji::registry_loaded() {
-		let list = emoji::registry_category_list();
-		let name_list: Vec<&str> =
-			list.iter().map(|(_, name)| name.as_str()).collect();
-		category_dropdown.set_model(Some(&gtk::StringList::new(&name_list)));
-		let first_id = list.first().map(|(id, _)| *id);
-		state.borrow_mut().category_list = list;
-		if let Some(first_id) = first_id {
-			state.borrow_mut().item_list =
-				emoji::registry_category_items(first_id);
-			render_items();
-		}
+		state.borrow_mut().section_list = emoji::registry_category_list()
+			.into_iter()
+			.map(|(id, name)| (name, emoji::registry_category_items(id)))
+			.collect();
+		render_items();
 	} else {
-		let (sender, receiver) = channel::<Vec<(i64, String)>>();
+		state.borrow_mut().loading = true;
+		render_items();
+		let (sender, receiver) =
+			channel::<Vec<(String, Vec<emoji::EmojiInfo>)>>();
 		std::thread::spawn(move || {
-			let _ = sender.send(emoji::category_list());
+			let section_list = emoji::category_list()
+				.into_iter()
+				.map(|(id, name)| (name, emoji::category_items(id)))
+				.collect();
+			let _ = sender.send(section_list);
 		});
 		let state = state.clone();
-		let category_dropdown = category_dropdown.clone();
-		let fetch_items = fetch_items.clone();
+		let render_items = render_items.clone();
 		let status = status.clone();
 		glib::timeout_add_local(Duration::from_millis(50), move || {
 			match receiver.try_recv() {
-				Ok(list) => {
-					if list.is_empty() {
+				Ok(section_list) => {
+					if section_list.is_empty() {
+						state.borrow_mut().loading = false;
 						status.set_text("絵文字サーバーへ接続できませんでした");
 						return glib::ControlFlow::Break;
 					}
-					let name_list: Vec<&str> =
-						list.iter().map(|(_, name)| name.as_str()).collect();
-					category_dropdown
-						.set_model(Some(&gtk::StringList::new(&name_list)));
-					let first_id = list[0].0;
-					state.borrow_mut().category_list = list;
-					fetch_items(first_id);
+					{
+						let mut borrowed = state.borrow_mut();
+						borrowed.section_list = section_list;
+						borrowed.loading = false;
+					}
+					render_items();
 					glib::ControlFlow::Break
 				}
 				Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -5226,7 +5227,8 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 		});
 	}
 
-	//画像が届いたボタンから順に画像へ差し替える
+	//画像が届いたボタンから順に画像へ差し替える。
+	//差し替え済みと取得失敗は待ち行列から外して走査を軽くする
 	{
 		let state = state.clone();
 		let popover_weak = popover.downgrade();
@@ -5238,17 +5240,22 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 			if popover.is_visible() == false {
 				return glib::ControlFlow::Continue;
 			}
-			for (id, item_button) in &state.borrow().button_list {
-				if let Some(Some(pixbuf)) = emoji_image_cached(*id) {
-					let already_image = item_button
-						.child()
-						.map(|child| child.is::<gtk::Image>())
-						.unwrap_or(false);
-					if already_image == false {
-						item_button.set_child(Some(&make_icon_image(&pixbuf)));
+			let pending_list =
+				std::mem::take(&mut state.borrow_mut().button_list);
+			let mut rest_list = Vec::new();
+			for (id, item_button) in pending_list {
+				match emoji_image_cached(id) {
+					Some(Some(pixbuf)) => {
+						item_button
+							.set_child(Some(&make_icon_image(&pixbuf)));
 					}
+					//取得失敗は空枠のまま確定
+					Some(None) => {}
+					None => rest_list.push((id, item_button)),
 				}
 			}
+			//走査中に分割描画で増えた分と合わせる
+			state.borrow_mut().button_list.extend(rest_list);
 			glib::ControlFlow::Continue
 		});
 	}
@@ -7749,6 +7756,9 @@ fn build_ui_and_run(
 		#pending-file-preview-text { font-family: monospace; font-size: 7pt; background-color: #fff; color: #222; border-radius: 4px; padding: 4px; }\n\
 		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n\
 		#theme-card-selected { border: 2px solid currentColor; }\n\
+		button.emoji-picker-item { background: none; background-image: none; border: none; box-shadow: none; padding: 2px; min-width: 0; min-height: 0; }\n\
+		button.emoji-picker-item:hover { background: alpha(currentColor, 0.10); }\n\
+		.emoji-picker-category { font-weight: bold; }\n\
 		paned > separator { background: transparent; border: none; box-shadow: none; min-width: 0px; min-height: 8px; }\n",
 	);
 	if let Some(display) = gdk::Display::default() {
