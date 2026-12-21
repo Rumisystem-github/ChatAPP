@@ -7544,6 +7544,8 @@ impl SplashProgress {
 		};
 		self.current_phase.set(phase);
 		for (index, block) in self.phase_block_list.iter().enumerate() {
+			//点滅で暗くなったまま次のフェーズへ進まないよう戻す
+			block.set_opacity(1.0);
 			block.remove_css_class("splash-phase-done");
 			block.remove_css_class("splash-phase-current");
 			if index < phase {
