@@ -5495,7 +5495,7 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 				.item()
 				.and_downcast::<glib::BoxedAnyObject>()
 				.expect("BoxedAnyObject");
-			let row = row.borrow::<RowKind>().clone();
+			let row = row.borrow::<RowKind>();
 			let row_box = list_item
 				.child()
 				.and_downcast::<gtk::Box>()
@@ -5512,9 +5512,11 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 				.next_sibling()
 				.and_downcast::<gtk::Box>()
 				.expect("items Box");
-			match row {
+			let mut animated_push_list = Vec::new();
+			let mut pending_push_list = Vec::new();
+			match &*row {
 				RowKind::Header(name) => {
-					header.set_text(&name);
+					header.set_text(name);
 					header.set_visible(true);
 					separator.set_visible(true);
 					items_box.set_visible(false);
@@ -5536,11 +5538,15 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 						match item_list.get(col) {
 							Some(item) => {
 								picture.set_visible(true);
-								picture.set_widget_name(&item.name);
-								picture.set_tooltip_text(Some(&item.name));
+								if picture.widget_name().as_str() != item.name
+								{
+									picture.set_widget_name(&item.name);
+									picture
+										.set_tooltip_text(Some(&item.name));
+								}
 								let texture = match emoji_animation(item.id) {
 									Some(animation) => {
-										state.borrow_mut().animated_list.push((
+										animated_push_list.push((
 											picture.downgrade(),
 											item.id,
 											item.name.clone(),
@@ -5566,7 +5572,7 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 									}
 								};
 								if texture.is_none() {
-									state.borrow_mut().pending_list.push((
+									pending_push_list.push((
 										picture.downgrade(),
 										item.id,
 										item.name.clone(),
@@ -5592,6 +5598,13 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 						}
 					}
 				}
+			}
+			if animated_push_list.is_empty() == false
+				|| pending_push_list.is_empty() == false
+			{
+				let mut borrowed = state.borrow_mut();
+				borrowed.animated_list.extend(animated_push_list);
+				borrowed.pending_list.extend(pending_push_list);
 			}
 		});
 	}
@@ -5820,7 +5833,13 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 						continue;
 					}
 					if let Some(animation) = emoji_animation(id) {
-						picture.set_paintable(Some(animation.texture()));
+						let texture = animation.texture();
+						let current = picture.paintable();
+						if current.as_ref().map(|p| p.as_ptr())
+							!= Some(texture.upcast_ref::<gdk::Paintable>().as_ptr())
+						{
+							picture.set_paintable(Some(texture));
+						}
 					}
 					rest_list.push((weak, id, name));
 				}
