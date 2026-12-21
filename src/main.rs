@@ -2232,28 +2232,39 @@ fn decode_image_file_scaled(
 fn load_full_image(
 	file: &AttachFile,
 ) -> Option<(gdk_pixbuf::Pixbuf, Option<std::path::PathBuf>)> {
+	let path = viewer_temp_path(file);
+	decode_full_image_file(&path)
+		.map(|(pixbuf, is_gif)| (pixbuf, if is_gif { Some(path) } else { None }))
+}
+
+//原本ファイルを原寸でデコードする。GIFかどうかも返す
+fn decode_full_image_file(
+	path: &std::path::Path,
+) -> Option<(gdk_pixbuf::Pixbuf, bool)> {
 	use gdk_pixbuf::prelude::PixbufLoaderExt;
 	use std::io::Read;
-	let path = viewer_temp_path(file);
-	let mut file_handle = std::fs::File::open(&path).ok()?;
+	let mut file_handle = std::fs::File::open(path).ok()?;
 	let mut header = [0u8; 6];
 	let header_len = file_handle.read(&mut header).ok()?;
 	let is_gif = header_len >= 4 && &header[..4] == b"GIF8";
-	//先頭フレームだけ少しずつ読んで取り出す
 	let loader = gdk_pixbuf::PixbufLoader::new();
 	let _ = loader.write(&header[..header_len]);
 	let mut buf = vec![0u8; 256 * 1024];
 	loop {
-		if let Some(pixbuf) = loader.pixbuf() {
-			let _ = loader.close();
-			return Some((pixbuf, if is_gif { Some(path) } else { None }));
+		//GIFは先頭フレームだけ取り出して、あとはストリーミング再生に任せる。
+		//静止画で同じことをすると、PixbufLoaderはヘッダーが読めた時点で
+		//pixbufを返すので、途中までしかデコードされていない画像
+		//(残りが灰色一色)になってしまう。静止画は最後まで読む
+		if is_gif {
+			if let Some(pixbuf) = loader.pixbuf() {
+				let _ = loader.close();
+				return Some((pixbuf, true));
+			}
 		}
 		match file_handle.read(&mut buf) {
 			Ok(0) => {
 				let _ = loader.close();
-				return loader
-					.pixbuf()
-					.map(|pixbuf| (pixbuf, if is_gif { Some(path) } else { None }));
+				return loader.pixbuf().map(|pixbuf| (pixbuf, is_gif));
 			}
 			Ok(count) => {
 				if loader.write(&buf[..count]).is_err() {
@@ -8231,6 +8242,45 @@ mod tests {
 		assert!(shown.contains("先頭4Bだけ表示"));
 
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn full_image_decode_reads_to_end() {
+		//256KiBの読み込み単位を超える静止画でも、最後まで
+		//デコードされること(途中から灰色一色になるバグの回帰テスト)
+		let width = 800i32;
+		let height = 800i32;
+		let mut data = vec![0u8; (width * height * 3) as usize];
+		let mut seed = 0x12345678u32;
+		for byte in data.iter_mut() {
+			seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+			*byte = (seed >> 24) as u8;
+		}
+		let source = gdk_pixbuf::Pixbuf::from_bytes(
+			&glib::Bytes::from(&data),
+			gdk_pixbuf::Colorspace::Rgb,
+			false,
+			8,
+			width,
+			height,
+			width * 3,
+		);
+		let path = std::env::temp_dir().join(format!(
+			"rumichat-full-image-test-{}.png",
+			std::process::id()
+		));
+		source.savev(&path, "png", &[]).unwrap();
+		assert!(std::fs::metadata(&path).unwrap().len() > 256 * 1024);
+		let (pixbuf, is_gif) = decode_full_image_file(&path).unwrap();
+		assert_eq!(is_gif, false);
+		assert_eq!(pixbuf.width(), width);
+		assert_eq!(pixbuf.height(), height);
+		//右下の画素まで元の色と一致すること
+		let pixels = pixbuf.read_pixel_bytes();
+		let offset = ((height - 1) * pixbuf.rowstride() + (width - 1) * 3) as usize;
+		let expected = ((height - 1) * width * 3 + (width - 1) * 3) as usize;
+		assert_eq!(&pixels[offset..offset + 3], &data[expected..expected + 3]);
+		let _ = std::fs::remove_file(&path);
 	}
 
 }
