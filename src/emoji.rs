@@ -2,6 +2,7 @@
 //入力中のUnicode絵文字は:名前:へ、送信時に:名前:を:ID:へ変換し、
 //表示時は:ID:をlookupして画像を本文へ入れる
 use crate::net;
+use gtk::{gdk_pixbuf, glib};
 use crate::rsdf::Value;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
@@ -319,6 +320,184 @@ pub fn image_cache_write(id: i64, data: &[u8]) {
 	}
 }
 
+//表示用サムネイル(56px PNG、28px表示の2倍)のキャッシュ置き場。
+//原本がSVG/WebP/APNGでも、表示時はPNGを読むだけにして
+//ピッカーを開くときのデコード負荷とローダー不足を避ける
+pub fn thumbnail_path(id: i64) -> std::path::PathBuf {
+	net::cache_dir()
+		.join("emoji")
+		.join(format!("{}.png", id))
+}
+
+pub fn thumbnail_read(id: i64) -> Option<Vec<u8>> {
+	std::fs::read(thumbnail_path(id)).ok()
+}
+
+fn thumbnail_write(id: i64, data: &[u8]) {
+	let path = thumbnail_path(id);
+	if let Some(dir) = path.parent() {
+		let _ = std::fs::create_dir_all(dir);
+	}
+	let part_path = path.with_extension("png.part");
+	if std::fs::write(&part_path, data).is_ok() {
+		let _ = std::fs::rename(&part_path, &path);
+	}
+}
+
+const THUMBNAIL_SIZE: i32 = 56;
+
+//pixbufで読める形式なら縮小してPNG化する
+fn pixbuf_thumbnail_png(data: &[u8]) -> Option<Vec<u8>> {
+	use gdk_pixbuf::prelude::PixbufLoaderExt;
+	let loader = gdk_pixbuf::PixbufLoader::new();
+	loader.connect_size_prepared(|loader, width, height| {
+		if width > THUMBNAIL_SIZE || height > THUMBNAIL_SIZE {
+			let ratio = f64::min(
+				THUMBNAIL_SIZE as f64 / width as f64,
+				THUMBNAIL_SIZE as f64 / height as f64,
+			);
+			loader.set_size(
+				((width as f64 * ratio) as i32).max(1),
+				((height as f64 * ratio) as i32).max(1),
+			);
+		}
+	});
+	if loader.write(data).is_err() || loader.close().is_err() {
+		return None;
+	}
+	loader.pixbuf()?.save_to_bufferv("png", &[]).ok()
+}
+
+//APNGはgdk-pixbufが読めないので、アニメーション用チャンクを
+//落として静止PNG(先頭フレーム)にする
+fn apng_to_png(data: &[u8]) -> Option<Vec<u8>> {
+	if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
+		return None;
+	}
+	let mut out = data[..8].to_vec();
+	let mut pos = 8usize;
+	let mut is_apng = false;
+	while pos + 8 <= data.len() {
+		let length =
+			u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+		let kind = &data[pos + 4..pos + 8];
+		let end = pos + 8 + length + 4;
+		if end > data.len() {
+			return None;
+		}
+		if kind == b"acTL" {
+			is_apng = true;
+		}
+		if kind != b"acTL" && kind != b"fcTL" && kind != b"fdAT" {
+			out.extend_from_slice(&data[pos..end]);
+		}
+		pos = end;
+	}
+	if is_apng {
+		Some(out)
+	} else {
+		None
+	}
+}
+
+//SVGはresvgでラスタライズする(ローダー有無に依存しない)
+fn svg_thumbnail_png(data: &[u8]) -> Option<Vec<u8>> {
+	let tree = resvg::usvg::Tree::from_data(
+		data,
+		&resvg::usvg::Options::default(),
+	)
+	.ok()?;
+	let size = tree.size();
+	let scale = f64::min(
+		THUMBNAIL_SIZE as f64 / size.width() as f64,
+		THUMBNAIL_SIZE as f64 / size.height() as f64,
+	) as f32;
+	let width = ((size.width() * scale).ceil() as u32).max(1);
+	let height = ((size.height() * scale).ceil() as u32).max(1);
+	let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+	resvg::render(
+		&tree,
+		resvg::tiny_skia::Transform::from_scale(scale, scale),
+		&mut pixmap.as_mut(),
+	);
+	pixmap.encode_png().ok()
+}
+
+//WebPはimage-webpでデコードする
+fn webp_thumbnail_png(data: &[u8]) -> Option<Vec<u8>> {
+	let mut decoder =
+		image_webp::WebPDecoder::new(std::io::Cursor::new(data)).ok()?;
+	let (width, height) = decoder.dimensions();
+	let mut buf = vec![0u8; decoder.output_buffer_size()?];
+	decoder.read_image(&mut buf).ok()?;
+	let has_alpha = decoder.has_alpha();
+	let channels = if has_alpha { 4 } else { 3 };
+	let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+		&glib::Bytes::from(&buf),
+		gdk_pixbuf::Colorspace::Rgb,
+		has_alpha,
+		8,
+		width as i32,
+		height as i32,
+		width as i32 * channels,
+	);
+	let scaled = if width as i32 > THUMBNAIL_SIZE
+		|| height as i32 > THUMBNAIL_SIZE
+	{
+		let ratio = f64::min(
+			THUMBNAIL_SIZE as f64 / width as f64,
+			THUMBNAIL_SIZE as f64 / height as f64,
+		);
+		pixbuf.scale_simple(
+			((width as f64 * ratio) as i32).max(1),
+			((height as f64 * ratio) as i32).max(1),
+			gdk_pixbuf::InterpType::Bilinear,
+		)?
+	} else {
+		pixbuf
+	};
+	scaled.save_to_bufferv("png", &[]).ok()
+}
+
+//原本からサムネイルPNGを作る。形式は中身で判別する
+pub fn make_thumbnail_png(data: &[u8]) -> Option<Vec<u8>> {
+	if let Some(png) = pixbuf_thumbnail_png(data) {
+		return Some(png);
+	}
+	if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+		return webp_thumbnail_png(data);
+	}
+	if let Some(png) = apng_to_png(data) {
+		return pixbuf_thumbnail_png(&png);
+	}
+	//SVG(XML宣言やコメントが前に付くことがある)
+	let head = &data[..data.len().min(1024)];
+	if head.windows(4).any(|window| window == b"<svg")
+		|| head.windows(5).any(|window| window == b"<?xml")
+	{
+		return svg_thumbnail_png(data);
+	}
+	None
+}
+
+//サムネイルを用意する。既にあればそれを、無ければ原本から作る
+pub fn ensure_thumbnail(id: i64, original: Option<&[u8]>) -> Option<Vec<u8>> {
+	if let Some(png) = thumbnail_read(id) {
+		return Some(png);
+	}
+	let owned;
+	let data = match original {
+		Some(data) => data,
+		None => {
+			owned = image_cache_read(id)?;
+			&owned
+		}
+	};
+	let png = make_thumbnail_png(data)?;
+	thumbnail_write(id, &png);
+	Some(png)
+}
+
 //起動時タスク: 絵文字データを毎回取得し、画像は未キャッシュ分だけ取得する。
 //progress(段階名, 完了数, 全体数)で進捗を通知する。失敗しても起動は止めない
 pub fn startup_fetch<F>(mut progress: F)
@@ -385,10 +564,11 @@ where
 	if let Ok(mut locked) = registry().write() {
 		*locked = Some(reg);
 	}
-	//画像キャッシュ: 既にあるものは取得しない
+	//画像キャッシュ: サムネイル既にあるものは取得しない。
+	//原本だけあるものは再取得せずサムネイルだけ作る
 	let missing_list: Vec<EmojiInfo> = all_items
 		.into_iter()
-		.filter(|item| image_cache_path(item.id).exists() == false)
+		.filter(|item| thumbnail_path(item.id).exists() == false)
 		.collect();
 	let total_image = missing_list.len();
 	progress("絵文字画像", 0, total_image);
@@ -408,8 +588,18 @@ where
 			};
 			match item {
 				Some(item) => {
-					if let Some(data) = net::http_get_url(&item.url) {
-						image_cache_write(item.id, &data);
+					let data = match image_cache_read(item.id) {
+						Some(data) => Some(data),
+						None => {
+							let data = net::http_get_url(&item.url);
+							if let Some(data) = &data {
+								image_cache_write(item.id, data);
+							}
+							data
+						}
+					};
+					if let Some(data) = data {
+						let _ = ensure_thumbnail(item.id, Some(&data));
 					}
 					let _ = sender.send(());
 				}
@@ -642,6 +832,28 @@ mod tests {
 		assert_eq!(list.len(), 2);
 		assert_eq!(value_i64(list[0].get("ID")), Some(1));
 		assert_eq!(list[0].get("NAME").unwrap().as_str(), Some("a&b"));
+	}
+
+	#[test]
+	fn thumbnail_from_svg() {
+		let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><circle cx="64" cy="64" r="60" fill="#ffcc00"/></svg>"##;
+		let png = make_thumbnail_png(svg).expect("svg thumbnail");
+		assert!(png.starts_with(b"\x89PNG"));
+	}
+
+	#[test]
+	fn apng_chunks_stripped() {
+		//acTLを含むPNGは静止PNGへ変換される
+		let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+		for kind in [b"IHDR", b"acTL", b"fcTL", b"IDAT", b"fdAT", b"IEND"] {
+			data.extend_from_slice(&0u32.to_be_bytes());
+			data.extend_from_slice(kind);
+			data.extend_from_slice(&0u32.to_be_bytes());
+		}
+		let png = apng_to_png(&data).expect("apng");
+		assert!(png.windows(4).any(|w| w == b"IDAT"));
+		assert!(png.windows(4).any(|w| w == b"acTL") == false);
+		assert!(png.windows(4).any(|w| w == b"fdAT") == false);
 	}
 
 	#[test]

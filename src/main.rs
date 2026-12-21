@@ -1243,13 +1243,13 @@ fn ensure_emoji_image(app: &SharedApp, emoji_id: i64) {
 		borrowed.job_sender.clone()
 	};
 	std::thread::spawn(move || {
-		//ディスクキャッシュ優先。無ければ取得してキャッシュへ入れる
-		let data = emoji::image_cache_read(emoji_id).or_else(|| {
+		//サムネイルPNG優先。無ければ原本(キャッシュ/取得)から作る
+		let data = emoji::ensure_thumbnail(emoji_id, None).or_else(|| {
 			let info = emoji::registry_by_id(emoji_id)
 				.or_else(|| emoji::lookup_by_id(emoji_id))?;
 			let data = net::http_get_url(&info.url)?;
 			emoji::image_cache_write(emoji_id, &data);
-			Some(data)
+			emoji::ensure_thumbnail(emoji_id, Some(&data)).or(Some(data))
 		});
 		let _ = sender.send(Job::EmojiImage(emoji_id, data));
 	});
