@@ -1334,6 +1334,7 @@ mod emoji_paintable_imp {
 		pub(super) width: Cell<i32>,
 		pub(super) height: Cell<i32>,
 		pub(super) last_frame: Cell<usize>,
+		pub(super) placeholder: Cell<bool>,
 	}
 
 	impl Default for EmojiPaintable {
@@ -1344,6 +1345,7 @@ mod emoji_paintable_imp {
 				width: Cell::new(EMOJI_DISPLAY_SIZE),
 				height: Cell::new(EMOJI_DISPLAY_SIZE),
 				last_frame: Cell::new(usize::MAX),
+				placeholder: Cell::new(false),
 			}
 		}
 	}
@@ -1360,6 +1362,18 @@ mod emoji_paintable_imp {
 
 	impl PaintableImpl for EmojiPaintable {
 		fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+			if self.placeholder.get() {
+				snapshot.append_color(
+					&gdk::RGBA::new(0.5, 0.5, 0.5, 0.66),
+					&gtk::graphene::Rect::new(
+						0.0,
+						0.0,
+						width as f32,
+						height as f32,
+					),
+				);
+				return;
+			}
 			let texture = match self.animation.borrow().as_ref() {
 				Some(animation) => Some(animation.texture().clone()),
 				None => self.texture.borrow().clone(),
@@ -1445,6 +1459,13 @@ fn make_static_emoji_paintable(
 	paintable.imp().width.set(width);
 	paintable.imp().height.set(height);
 	*paintable.imp().texture.borrow_mut() = Some(texture);
+	paintable
+}
+
+fn make_placeholder_paintable() -> EmojiPaintable {
+	use gtk::subclass::prelude::ObjectSubclassIsExt;
+	let paintable: EmojiPaintable = glib::Object::new();
+	paintable.imp().placeholder.set(true);
 	paintable
 }
 
@@ -1535,21 +1556,13 @@ fn render_message_body(
 							missing_list.push(id);
 							buffer.insert_paintable(
 								&mut buffer.end_iter(),
-								&make_static_emoji_paintable(
-									emoji_placeholder_texture(),
-									EMOJI_DISPLAY_SIZE,
-									EMOJI_DISPLAY_SIZE,
-								),
+								&make_placeholder_paintable(),
 							);
 						} else {
 							//取得失敗も灰色四角で出す
 							buffer.insert_paintable(
 								&mut buffer.end_iter(),
-								&make_static_emoji_paintable(
-									emoji_placeholder_texture(),
-									EMOJI_DISPLAY_SIZE,
-									EMOJI_DISPLAY_SIZE,
-								),
+								&make_placeholder_paintable(),
 							);
 						}
 					}
