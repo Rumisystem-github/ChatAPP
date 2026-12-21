@@ -1330,6 +1330,9 @@ mod emoji_paintable_imp {
 
 	pub struct EmojiPaintable {
 		pub(super) animation: RefCell<Option<Rc<EmojiAnimation>>>,
+		pub(super) texture: RefCell<Option<gdk::Texture>>,
+		pub(super) width: Cell<i32>,
+		pub(super) height: Cell<i32>,
 		pub(super) last_frame: Cell<usize>,
 	}
 
@@ -1337,6 +1340,9 @@ mod emoji_paintable_imp {
 		fn default() -> Self {
 			Self {
 				animation: RefCell::new(None),
+				texture: RefCell::new(None),
+				width: Cell::new(EMOJI_DISPLAY_SIZE),
+				height: Cell::new(EMOJI_DISPLAY_SIZE),
 				last_frame: Cell::new(usize::MAX),
 			}
 		}
@@ -1354,9 +1360,13 @@ mod emoji_paintable_imp {
 
 	impl PaintableImpl for EmojiPaintable {
 		fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
-			if let Some(animation) = self.animation.borrow().as_ref() {
+			let texture = match self.animation.borrow().as_ref() {
+				Some(animation) => Some(animation.texture().clone()),
+				None => self.texture.borrow().clone(),
+			};
+			if let Some(texture) = texture {
 				snapshot.append_texture(
-					animation.texture(),
+					&texture,
 					&gtk::graphene::Rect::new(
 						0.0,
 						0.0,
@@ -1367,18 +1377,13 @@ mod emoji_paintable_imp {
 			}
 		}
 		fn intrinsic_width(&self) -> i32 {
-			self.animation
-				.borrow()
-				.as_ref()
-				.map(|animation| animation.width)
-				.unwrap_or(EMOJI_DISPLAY_SIZE)
+			self.width.get()
 		}
 		fn intrinsic_height(&self) -> i32 {
-			self.animation
-				.borrow()
-				.as_ref()
-				.map(|animation| animation.height)
-				.unwrap_or(EMOJI_DISPLAY_SIZE)
+			self.height.get()
+		}
+		fn intrinsic_aspect_ratio(&self) -> f64 {
+			self.width.get() as f64 / self.height.get().max(1) as f64
 		}
 	}
 }
@@ -1397,6 +1402,8 @@ thread_local! {
 fn make_emoji_paintable(animation: Rc<EmojiAnimation>) -> EmojiPaintable {
 	use gtk::subclass::prelude::ObjectSubclassIsExt;
 	let paintable: EmojiPaintable = glib::Object::new();
+	paintable.imp().width.set(animation.width);
+	paintable.imp().height.set(animation.height);
 	*paintable.imp().animation.borrow_mut() = Some(animation);
 	EMOJI_PAINTABLE_LIST.with(|list| {
 		list.borrow_mut().push(paintable.downgrade());
@@ -1422,6 +1429,22 @@ fn make_emoji_paintable(animation: Rc<EmojiAnimation>) -> EmojiPaintable {
 			glib::ControlFlow::Continue
 		});
 	}
+	paintable
+}
+
+//静止画絵文字・プレースホルダー用Paintable。
+//Textureを直接入れると環境によって空白になるため、
+//アニメーションと同じ自前Paintableで描く
+fn make_static_emoji_paintable(
+	texture: gdk::Texture,
+	width: i32,
+	height: i32,
+) -> EmojiPaintable {
+	use gtk::subclass::prelude::ObjectSubclassIsExt;
+	let paintable: EmojiPaintable = glib::Object::new();
+	paintable.imp().width.set(width);
+	paintable.imp().height.set(height);
+	*paintable.imp().texture.borrow_mut() = Some(texture);
 	paintable
 }
 
@@ -1499,7 +1522,11 @@ fn render_message_body(
 					Some(Some(pixbuf)) => {
 						buffer.insert_paintable(
 							&mut buffer.end_iter(),
-							&gdk::Texture::for_pixbuf(&pixbuf),
+							&make_static_emoji_paintable(
+								gdk::Texture::for_pixbuf(&pixbuf),
+								pixbuf.width(),
+								pixbuf.height(),
+							),
 						);
 					}
 					cached => {
@@ -1508,13 +1535,21 @@ fn render_message_body(
 							missing_list.push(id);
 							buffer.insert_paintable(
 								&mut buffer.end_iter(),
-								&emoji_placeholder_texture(),
+								&make_static_emoji_paintable(
+									emoji_placeholder_texture(),
+									EMOJI_DISPLAY_SIZE,
+									EMOJI_DISPLAY_SIZE,
+								),
 							);
 						} else {
 							//取得失敗も灰色四角で出す
 							buffer.insert_paintable(
 								&mut buffer.end_iter(),
-								&emoji_placeholder_texture(),
+								&make_static_emoji_paintable(
+									emoji_placeholder_texture(),
+									EMOJI_DISPLAY_SIZE,
+									EMOJI_DISPLAY_SIZE,
+								),
 							);
 						}
 					}
