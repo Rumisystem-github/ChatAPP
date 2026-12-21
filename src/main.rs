@@ -5196,6 +5196,9 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	scroll.set_min_content_width(WIDTH);
 	scroll.set_min_content_height(300);
 	scroll.set_max_content_height(300);
+	//スクロールバーは重ねず常時表示のGtk既定の挙動にする
+	scroll.set_overlay_scrolling(false);
+	scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Always);
 	scroll.set_child(Some(&list_view));
 	let status = gtk::Label::new(Some("読み込み中…"));
 	status.set_halign(gtk::Align::Start);
