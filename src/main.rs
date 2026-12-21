@@ -1193,6 +1193,32 @@ fn emoji_texture(id: i64) -> Option<gdk::Texture> {
 	texture
 }
 
+//ロード中の絵文字の代わりに出す半透明の灰色四角
+fn emoji_placeholder_texture() -> gdk::Texture {
+	thread_local! {
+		static PLACEHOLDER: RefCell<Option<gdk::Texture>> =
+			RefCell::new(None);
+	}
+	PLACEHOLDER.with(|stored| {
+		let mut borrowed = stored.borrow_mut();
+		if let Some(texture) = borrowed.as_ref() {
+			return texture.clone();
+		}
+		let pixbuf = gdk_pixbuf::Pixbuf::new(
+			gdk_pixbuf::Colorspace::Rgb,
+			true,
+			8,
+			EMOJI_DISPLAY_SIZE,
+			EMOJI_DISPLAY_SIZE,
+		)
+		.expect("placeholder pixbuf");
+		pixbuf.fill(0x80808066);
+		let texture = gdk::Texture::for_pixbuf(&pixbuf);
+		*borrowed = Some(texture.clone());
+		texture
+	})
+}
+
 //GIF/APNG絵文字のアニメーション(フレームテクスチャ列)
 struct EmojiAnimation {
 	frame_list: Vec<(gdk::Texture, u32)>,
@@ -1490,12 +1516,18 @@ fn render_message_body(
 					}
 					cached => {
 						if cached.is_none() {
+							//ロード中は灰色四角を出しておく
 							missing_list.push(id);
+							buffer.insert_paintable(
+								&mut buffer.end_iter(),
+								&emoji_placeholder_texture(),
+							);
+						} else {
+							buffer.insert(
+								&mut buffer.end_iter(),
+								&format!(":{}:", id),
+							);
 						}
-						buffer.insert(
-							&mut buffer.end_iter(),
-							&format!(":{}:", id),
-						);
 					}
 				}
 			}
@@ -5474,9 +5506,9 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 										picture.set_paintable(Some(&texture));
 									}
 									None => {
-										picture.set_paintable(
-											None::<&gdk::Texture>,
-										);
+										picture.set_paintable(Some(
+											&emoji_placeholder_texture(),
+										));
 										ensure_emoji_image(&app, item.id);
 									}
 								}
