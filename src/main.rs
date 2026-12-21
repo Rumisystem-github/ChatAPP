@@ -5408,7 +5408,7 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 	#[derive(Clone)]
 	enum RowKind {
 		Header(String),
-		Items(Vec<emoji::EmojiInfo>),
+		Items(Vec<(usize, usize)>),
 	}
 	#[derive(Default)]
 	struct PickerState {
@@ -5528,6 +5528,19 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 					header.set_visible(false);
 					separator.set_visible(false);
 					items_box.set_visible(true);
+					let item_list: Vec<emoji::EmojiInfo> = {
+						let borrowed = state.borrow();
+						item_list
+							.iter()
+							.filter_map(|(section, index)| {
+								borrowed
+									.section_list
+									.get(*section)
+									.and_then(|(_, list)| list.get(*index))
+									.map(|(_, item)| item.clone())
+							})
+							.collect()
+					};
 					let mut picture = items_box.first_child();
 					for col in 0..COLS {
 						let widget = match picture.clone() {
@@ -5690,13 +5703,16 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 			let mut row_list: Vec<glib::BoxedAnyObject> = Vec::new();
 			{
 				let borrowed = state.borrow();
-				for (category_name, item_list) in &borrowed.section_list {
-					let shown_list: Vec<emoji::EmojiInfo> = item_list
+				for (section, (category_name, item_list)) in
+					borrowed.section_list.iter().enumerate()
+				{
+					let shown_list: Vec<(usize, usize)> = item_list
 						.iter()
-						.filter(|(lower_name, _)| {
+						.enumerate()
+						.filter(|(_, (lower_name, _))| {
 							query.is_empty() || lower_name.contains(&query)
 						})
-						.map(|(_, item)| item.clone())
+						.map(|(index, _)| (section, index))
 						.collect();
 					if shown_list.is_empty() {
 						continue;
