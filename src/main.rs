@@ -4998,32 +4998,23 @@ fn select_group(app: &SharedApp, group_id: i64) {
 //入力欄の+ボタンのメニュー。グループバーの+(グループ作成等)とは別に作る
 //絵文字ピッカー。カテゴリ名→水平線→絵文字の並びをスクロール一覧に
 //繰り返し、絵文字をクリックすると入力欄のカーソル位置へ:名前:を入れる。
-//数千件のボタンを作ると重いので、1枚のDrawingAreaに
-//見えている範囲だけ描く仮想化方式にする(描画自体はGTKの
-//レンダラーがGPUでやる)
+//数千件あるので、1行(見出し or 絵文字11個)を1項目とする
+//ListViewでウィジェットを使い回す仮想化方式にする
 fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	use std::sync::mpsc::channel;
 	const CELL: i32 = 34;
 	const WIDTH: i32 = 380;
 	const COLS: usize = (WIDTH / CELL) as usize;
-	const HEADER_HEIGHT: i32 = 26;
+	#[derive(Clone)]
 	enum RowKind {
 		Header(String),
 		Items(Vec<emoji::EmojiInfo>),
 	}
-	struct Row {
-		y: i32,
-		height: i32,
-		kind: RowKind,
-	}
 	#[derive(Default)]
 	struct PickerState {
 		section_list: Vec<(String, Vec<emoji::EmojiInfo>)>,
-		row_list: Vec<Row>,
-		total_height: i32,
-		pixbuf_map: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
-		hover_id: Option<i64>,
-		//描画時に画像が無かった件数。再描画タイマーの判断用
+		texture_map: HashMap<i64, Option<gdk::Texture>>,
+		//bind時に画像が無かった件数。再bindタイマーの判断用
 		missing: usize,
 		loading: bool,
 	}
@@ -5037,13 +5028,175 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	vbox.set_margin_bottom(8);
 	let search = gtk::Entry::new();
 	search.set_placeholder_text(Some("絵文字名で検索"));
-	let area = gtk::DrawingArea::new();
-	area.set_size_request(WIDTH, 1);
+	let model = gtk::gio::ListStore::new::<glib::BoxedAnyObject>();
+	let selection = gtk::NoSelection::new(Some(model.clone()));
+	let factory = gtk::SignalListItemFactory::new();
+	{
+		let app = app.clone();
+		let popover = popover.clone();
+		factory.connect_setup(move |_, list_item| {
+			let list_item = list_item
+				.downcast_ref::<gtk::ListItem>()
+				.expect("ListItem");
+			//見出し・水平線・絵文字行を1つの箱に入れ、bindで出し分ける
+			let row_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+			let header = gtk::Label::new(None);
+			header.set_halign(gtk::Align::Start);
+			header.set_margin_top(6);
+			let attr_list = pango::AttrList::new();
+			attr_list.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
+			header.set_attributes(Some(&attr_list));
+			let separator =
+				gtk::Separator::new(gtk::Orientation::Horizontal);
+			let items_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+			for _ in 0..COLS {
+				let picture = gtk::Picture::new();
+				picture.set_size_request(CELL, CELL);
+				picture.set_content_fit(gtk::ContentFit::ScaleDown);
+				picture.set_can_shrink(true);
+				let app = app.clone();
+				let popover = popover.clone();
+				let picture_weak = picture.downgrade();
+				let click = gtk::GestureClick::new();
+				click.connect_pressed(move |_, _, _, _| {
+					if let Some(picture) = picture_weak.upgrade() {
+						let name = picture.widget_name().to_string();
+						if name.is_empty() == false {
+							let entry = app.borrow().entry.clone();
+							entry
+								.buffer()
+								.insert_at_cursor(&format!(":{}:", name));
+							popover.popdown();
+							entry.grab_focus();
+						}
+					}
+				});
+				picture.add_controller(click);
+				pack_start(&items_box, &picture, false, false, 0);
+			}
+			pack_start(&row_box, &header, false, false, 0);
+			pack_start(&row_box, &separator, false, false, 0);
+			pack_start(&row_box, &items_box, false, false, 0);
+			list_item.set_child(Some(&row_box));
+			list_item.set_activatable(false);
+			list_item.set_selectable(false);
+		});
+	}
+	{
+		let state = state.clone();
+		let app = app.clone();
+		factory.connect_bind(move |_, list_item| {
+			let list_item = list_item
+				.downcast_ref::<gtk::ListItem>()
+				.expect("ListItem");
+			let row = list_item
+				.item()
+				.and_downcast::<glib::BoxedAnyObject>()
+				.expect("BoxedAnyObject");
+			let row = row.borrow::<RowKind>().clone();
+			let row_box = list_item
+				.child()
+				.and_downcast::<gtk::Box>()
+				.expect("row Box");
+			let header = row_box
+				.first_child()
+				.and_downcast::<gtk::Label>()
+				.expect("header");
+			let separator = header
+				.next_sibling()
+				.and_downcast::<gtk::Separator>()
+				.expect("separator");
+			let items_box = separator
+				.next_sibling()
+				.and_downcast::<gtk::Box>()
+				.expect("items Box");
+			match row {
+				RowKind::Header(name) => {
+					header.set_text(&name);
+					header.set_visible(true);
+					separator.set_visible(true);
+					items_box.set_visible(false);
+				}
+				RowKind::Items(item_list) => {
+					header.set_visible(false);
+					separator.set_visible(false);
+					items_box.set_visible(true);
+					let mut picture = items_box.first_child();
+					for col in 0..COLS {
+						let widget = match picture.clone() {
+							Some(widget) => widget,
+							None => break,
+						};
+						picture = widget.next_sibling();
+						let picture = widget
+							.downcast::<gtk::Picture>()
+							.expect("Picture");
+						match item_list.get(col) {
+							Some(item) => {
+								picture.set_visible(true);
+								picture.set_widget_name(&item.name);
+								picture.set_tooltip_text(Some(&item.name));
+								let texture = {
+									let mut borrowed = state.borrow_mut();
+									match borrowed.texture_map.get(&item.id) {
+										Some(texture) => texture.clone(),
+										None => {
+											match emoji_image_cached(item.id) {
+												Some(Some(pixbuf)) => {
+													let texture =
+														gdk::Texture::for_pixbuf(
+															&pixbuf,
+														);
+													borrowed.texture_map.insert(
+														item.id,
+														Some(texture.clone()),
+													);
+													Some(texture)
+												}
+												Some(None) => {
+													borrowed
+														.texture_map
+														.insert(item.id, None);
+													None
+												}
+												None => {
+													borrowed.missing += 1;
+													None
+												}
+											}
+										}
+									}
+								};
+								match texture {
+									Some(texture) => {
+										picture.set_paintable(Some(&texture));
+									}
+									None => {
+										picture.set_paintable(
+											None::<&gdk::Texture>,
+										);
+										ensure_emoji_image(&app, item.id);
+									}
+								}
+							}
+							None => {
+								picture.set_visible(false);
+								picture.set_widget_name("");
+								picture.set_paintable(None::<&gdk::Texture>);
+							}
+						}
+					}
+				}
+			}
+		});
+	}
+	let list_view = gtk::ListView::new(Some(selection), Some(factory));
+	list_view.set_single_click_activate(false);
 	let scroll = gtk::ScrolledWindow::new();
 	scroll.set_min_content_width(WIDTH);
 	scroll.set_min_content_height(300);
 	scroll.set_max_content_height(300);
-	scroll.set_child(Some(&area));
+	scroll.set_child(Some(&list_view));
 	let status = gtk::Label::new(Some("読み込み中…"));
 	status.set_halign(gtk::Align::Start);
 	pack_start(&vbox, &search, false, false, 0);
@@ -5051,196 +5204,18 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	pack_start(&vbox, &status, false, false, 0);
 	popover.set_child(Some(&vbox));
 
-	//座標から絵文字を引く(クリックとホバー共用)
-	let item_at: Rc<dyn Fn(f64, f64) -> Option<emoji::EmojiInfo>> = {
-		let state = state.clone();
-		Rc::new(move |x, y| {
-			let borrowed = state.borrow();
-			for row in &borrowed.row_list {
-				if y < row.y as f64 || y >= (row.y + row.height) as f64 {
-					continue;
-				}
-				if let RowKind::Items(item_list) = &row.kind {
-					let col = (x as i32) / CELL;
-					if col < 0 || col as usize >= COLS {
-						return None;
-					}
-					return item_list.get(col as usize).cloned();
-				}
-				return None;
-			}
-			None
-		})
-	};
-
-	//見えている範囲だけ描く
-	{
-		let state = state.clone();
-		let app = app.clone();
-		area.set_draw_func(move |area, cr, _width, _height| {
-			let (_x1, y1, _x2, y2) = match cr.clip_extents() {
-				Ok(extents) => extents,
-				Err(_) => (0.0, 0.0, WIDTH as f64, f64::MAX),
-			};
-			#[allow(deprecated)]
-			let color = area.style_context().color();
-			let mut borrowed = state.borrow_mut();
-			borrowed.missing = 0;
-			//描画中にensure_emoji_imageを呼ぶので、
-			//先に見えている行だけ複製して借用を離す
-			let visible_list: Vec<(i32, i32, Option<String>, Vec<emoji::EmojiInfo>)> =
-				borrowed
-					.row_list
-					.iter()
-					.filter(|row| {
-						(row.y + row.height) as f64 >= y1 && (row.y as f64) <= y2
-					})
-					.map(|row| match &row.kind {
-						RowKind::Header(name) => {
-							(row.y, row.height, Some(name.clone()), Vec::new())
-						}
-						RowKind::Items(item_list) => {
-							(row.y, row.height, None, item_list.clone())
-						}
-					})
-					.collect();
-			let hover_id = borrowed.hover_id;
-			drop(borrowed);
-			for (y, _height, header, item_list) in visible_list {
-				if let Some(name) = header {
-					cr.set_source_rgba(
-						color.red() as f64,
-						color.green() as f64,
-						color.blue() as f64,
-						color.alpha() as f64,
-					);
-					let layout = area.create_pango_layout(Some(&name));
-					let mut desc = pango::FontDescription::new();
-					desc.set_weight(pango::Weight::Bold);
-					layout.set_font_description(Some(&desc));
-					cr.move_to(2.0, (y + 4) as f64);
-					pangocairo::functions::show_layout(cr, &layout);
-					//水平線
-					cr.set_source_rgba(
-						color.red() as f64,
-						color.green() as f64,
-						color.blue() as f64,
-						0.3,
-					);
-					cr.set_line_width(1.0);
-					cr.move_to(0.0, (y + HEADER_HEIGHT - 3) as f64 + 0.5);
-					cr.line_to(WIDTH as f64, (y + HEADER_HEIGHT - 3) as f64 + 0.5);
-					let _ = cr.stroke();
-					continue;
-				}
-				for (col, item) in item_list.iter().enumerate() {
-					let cell_x = col as i32 * CELL;
-					if hover_id == Some(item.id) {
-						cr.set_source_rgba(
-							color.red() as f64,
-							color.green() as f64,
-							color.blue() as f64,
-							0.12,
-						);
-						cr.rectangle(
-							cell_x as f64,
-							y as f64,
-							CELL as f64,
-							CELL as f64,
-						);
-						let _ = cr.fill();
-					}
-					//画像はキャッシュし、無ければ取得を頼んで空枠のまま
-					let pixbuf = {
-						let mut borrowed = state.borrow_mut();
-						match borrowed.pixbuf_map.get(&item.id) {
-							Some(pixbuf) => pixbuf.clone(),
-							None => match emoji_image_cached(item.id) {
-								Some(pixbuf) => {
-									borrowed
-										.pixbuf_map
-										.insert(item.id, pixbuf.clone());
-									pixbuf
-								}
-								None => {
-									borrowed.missing += 1;
-									None
-								}
-							},
-						}
-					};
-					match pixbuf {
-						Some(pixbuf) => {
-							let offset = (CELL - EMOJI_DISPLAY_SIZE) / 2;
-							cr.set_source_pixbuf(
-								&pixbuf,
-								(cell_x + offset) as f64,
-								(y + offset) as f64,
-							);
-							let _ = cr.paint();
-						}
-						None => {
-							ensure_emoji_image(&app, item.id);
-						}
-					}
-				}
-			}
-		});
-	}
-
-	//クリックで挿入
-	{
-		let app = app.clone();
-		let popover = popover.clone();
-		let item_at = item_at.clone();
-		let click = gtk::GestureClick::new();
-		click.connect_pressed(move |_, _, x, y| {
-			if let Some(item) = item_at(x, y) {
-				let entry = app.borrow().entry.clone();
-				entry
-					.buffer()
-					.insert_at_cursor(&format!(":{}:", item.name));
-				popover.popdown();
-				entry.grab_focus();
-			}
-		});
-		area.add_controller(click);
-	}
-	//ホバーで名前をツールチップに出す
-	{
-		let state = state.clone();
-		let area_weak = area.downgrade();
-		let item_at = item_at.clone();
-		let motion = gtk::EventControllerMotion::new();
-		motion.connect_motion(move |_, x, y| {
-			let item = item_at(x, y);
-			let hover_id = item.as_ref().map(|item| item.id);
-			if state.borrow().hover_id != hover_id {
-				state.borrow_mut().hover_id = hover_id;
-				if let Some(area) = area_weak.upgrade() {
-					area.set_tooltip_text(
-						item.as_ref().map(|item| item.name.as_str()),
-					);
-					area.queue_draw();
-				}
-			}
-		});
-		area.add_controller(motion);
-	}
-
-	//検索語で絞って行レイアウトを作り直す(描画は仮想化済み)
+	//検索語で絞って行モデルを作り直す
 	let render_items: Rc<dyn Fn()> = {
 		let state = state.clone();
 		let search = search.clone();
 		let status = status.clone();
-		let area = area.clone();
+		let model = model.clone();
 		Rc::new(move || {
 			let query = search.text().to_string().to_lowercase();
 			let mut total = 0usize;
+			let mut row_list: Vec<glib::BoxedAnyObject> = Vec::new();
 			{
-				let mut borrowed = state.borrow_mut();
-				let mut row_list = Vec::new();
-				let mut y = 0i32;
+				let borrowed = state.borrow();
 				for (category_name, item_list) in &borrowed.section_list {
 					let shown_list: Vec<emoji::EmojiInfo> = item_list
 						.iter()
@@ -5254,31 +5229,22 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 						continue;
 					}
 					total += shown_list.len();
-					row_list.push(Row {
-						y,
-						height: HEADER_HEIGHT,
-						kind: RowKind::Header(category_name.clone()),
-					});
-					y += HEADER_HEIGHT;
+					row_list.push(glib::BoxedAnyObject::new(
+						RowKind::Header(category_name.clone()),
+					));
 					for chunk in shown_list.chunks(COLS) {
-						row_list.push(Row {
-							y,
-							height: CELL,
-							kind: RowKind::Items(chunk.to_vec()),
-						});
-						y += CELL;
+						row_list.push(glib::BoxedAnyObject::new(
+							RowKind::Items(chunk.to_vec()),
+						));
 					}
 				}
-				borrowed.row_list = row_list;
-				borrowed.total_height = y;
-				area.set_size_request(WIDTH, y.max(1));
 			}
+			model.splice(0, model.n_items(), &row_list);
 			if state.borrow().loading {
 				status.set_text("読み込み中…");
 			} else {
 				status.set_text(&format!("{}件", total));
 			}
-			area.queue_draw();
 		})
 	};
 	{
@@ -5332,20 +5298,20 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 		});
 	}
 
-	//画像が届いたら描き直す(不足がある間だけ)
+	//画像が届いたら再bindさせる(不足がある間だけ)
 	{
 		let state = state.clone();
 		let popover_weak = popover.downgrade();
-		let area_weak = area.downgrade();
+		let model = model.clone();
 		glib::timeout_add_local(Duration::from_millis(200), move || {
 			let popover = match popover_weak.upgrade() {
 				Some(popover) => popover,
 				None => return glib::ControlFlow::Break,
 			};
 			if popover.is_visible() && state.borrow().missing > 0 {
-				if let Some(area) = area_weak.upgrade() {
-					area.queue_draw();
-				}
+				state.borrow_mut().missing = 0;
+				let count = model.n_items();
+				model.items_changed(0, count, count);
 			}
 			glib::ControlFlow::Continue
 		});
