@@ -5412,7 +5412,7 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 	}
 	#[derive(Default)]
 	struct PickerState {
-		section_list: Vec<(String, Vec<emoji::EmojiInfo>)>,
+		section_list: Vec<(String, Vec<(String, emoji::EmojiInfo)>)>,
 		//アニメーション中の絵文字(画像, ID, 名前)。名前が変わったら外す
 		animated_list: Vec<(glib::WeakRef<gtk::Picture>, i64, String)>,
 		//ロード中の絵文字(画像, ID, 名前)。届いたら直接差し替える
@@ -5611,8 +5611,11 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 	list_view.set_single_click_activate(false);
 	let scroll = gtk::ScrolledWindow::new();
 	scroll.set_min_content_width(WIDTH);
+	scroll.set_max_content_width(WIDTH);
+	scroll.set_propagate_natural_width(false);
 	scroll.set_min_content_height(300);
 	scroll.set_max_content_height(300);
+	scroll.set_propagate_natural_height(false);
 	//スクロールバーは重ねず常時表示のGtk既定の挙動にする
 	scroll.set_overlay_scrolling(false);
 	scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Always);
@@ -5685,11 +5688,10 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 				for (category_name, item_list) in &borrowed.section_list {
 					let shown_list: Vec<emoji::EmojiInfo> = item_list
 						.iter()
-						.filter(|item| {
-							query.is_empty()
-								|| item.name.to_lowercase().contains(&query)
+						.filter(|(lower_name, _)| {
+							query.is_empty() || lower_name.contains(&query)
 						})
-						.cloned()
+						.map(|(_, item)| item.clone())
 						.collect();
 					if shown_list.is_empty() {
 						continue;
@@ -5715,25 +5717,56 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 	};
 	{
 		let render_items = render_items.clone();
-		search.connect_changed(move |_| render_items());
+		let generation = Rc::new(Cell::new(0u64));
+		search.connect_changed(move |_| {
+			//入力のたびに全件絞り込むと重いので、少し待ってから
+			generation.set(generation.get() + 1);
+			let current = generation.get();
+			let generation = generation.clone();
+			let render_items = render_items.clone();
+			glib::timeout_add_local_once(
+				std::time::Duration::from_millis(120),
+				move || {
+					if generation.get() == current {
+						render_items();
+					}
+				},
+			);
+		});
 	}
 
 	//カテゴリと絵文字の一覧取得(起動時に取得済みならそれを使う)
 	if emoji::registry_loaded() {
 		state.borrow_mut().section_list = emoji::registry_category_list()
 			.into_iter()
-			.map(|(id, name)| (name, emoji::registry_category_items(id)))
+			.map(|(id, name)| {
+				(
+					name,
+					emoji::registry_category_items(id)
+						.into_iter()
+						.map(|item| (item.name.to_lowercase(), item))
+						.collect(),
+				)
+			})
 			.collect();
 		render_items();
 	} else {
 		state.borrow_mut().loading = true;
 		render_items();
 		let (sender, receiver) =
-			channel::<Vec<(String, Vec<emoji::EmojiInfo>)>>();
+			channel::<Vec<(String, Vec<(String, emoji::EmojiInfo)>)>>();
 		std::thread::spawn(move || {
 			let section_list = emoji::category_list()
 				.into_iter()
-				.map(|(id, name)| (name, emoji::category_items(id)))
+				.map(|(id, name)| {
+					(
+						name,
+						emoji::category_items(id)
+							.into_iter()
+							.map(|item| (item.name.to_lowercase(), item))
+							.collect(),
+					)
+				})
 				.collect();
 			let _ = sender.send(section_list);
 		});
