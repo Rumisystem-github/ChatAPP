@@ -6430,6 +6430,9 @@ fn handle_job(app: &SharedApp, job: Job) {
 			for row_index in row_index_list {
 				refresh_message_body(app, row_index);
 			}
+			if app.borrow().stick_to_bottom.get() {
+				scroll_to_bottom(app);
+			}
 		}
 		Job::EmojiAnimation(emoji_id, frames) => {
 			EMOJI_ANIMATION_FETCHING.with(|set| {
@@ -6452,6 +6455,9 @@ fn handle_job(app: &SharedApp, job: Job) {
 			};
 			for row_index in row_index_list {
 				refresh_message_body(app, row_index);
+			}
+			if app.borrow().stick_to_bottom.get() {
+				scroll_to_bottom(app);
 			}
 		}
 		Job::Send(token, file_list, result) => match result {
@@ -8896,10 +8902,28 @@ fn build_ui_and_run(
 	{ let adjustment = msg_scroll.vadjustment();
 		let stick_to_bottom = app.borrow().stick_to_bottom.clone();
 		let button = scroll_bottom_button.clone();
+		let last_value = Rc::new(Cell::new(0.0f64));
+		let last_upper = Rc::new(Cell::new(0.0f64));
 		adjustment.connect_value_changed(move |adjustment| {
-			let near_bottom =
-				adjustment.value() + adjustment.page_size() >= adjustment.upper() - 80.0;
+			let value = adjustment.value();
+			let upper = adjustment.upper();
+			//絵文字等の読み込みで全体の高さが増えただけなら、
+			//下端から離れた扱いにしない(張り付きを維持する)
+			let grew_only = stick_to_bottom.get()
+				&& upper > last_upper.get()
+				&& value >= last_value.get() - 1.0;
+			last_value.set(value);
+			last_upper.set(upper);
+			let near_bottom = grew_only
+				|| value + adjustment.page_size() >= upper - 80.0;
 			stick_to_bottom.set(near_bottom);
+			if grew_only {
+				let adjustment = adjustment.clone();
+				glib::idle_add_local_once(move || {
+					adjustment
+						.set_value(adjustment.upper() - adjustment.page_size());
+				});
+			}
 			button.set_visible(near_bottom == false);
 			//どこまで遡っているかを記録する(500ms間引き)。
 			//一番下へ戻ったら記録を消す。復元途中は記録しない
