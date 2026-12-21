@@ -1,5 +1,8 @@
-# master / develop への push と develop 向けPRで
+# master / develop への push と develop / master 向けPRで
 # Linux / macOS / Windows 向けにビルドする。
+# レガシービルドはmaster向けPRのみ(マージ後の再利用が無いmaster pushでも)。
+# マージ後のpushでは、ツリーがPRヘッドと一致すればPRの成果物を再利用し、
+# ビルドし直さずにリリースだけ発行する。
 # リリース発行はpush時のみで、develop は「バージョン+コミットID」の
 # PreRelease、master は「バージョン」のLatestリリースを発行する。
 # PRではビルドと成果物のアップロードだけ行う。
@@ -15,9 +18,11 @@ on:
   pull_request:
     branches:
       - develop
+      - master
 
 permissions:
   contents: read
+  actions: read
 
 # リリース発行の競合を避けるため、pushは同じブランチの実行を直列化する。
 # PRは古い実行を止めて最新だけ回す
@@ -35,6 +40,8 @@ jobs:
       should_build: ${{ steps.plan.outputs.should_build }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
       make_latest: ${{ steps.plan.outputs.make_latest }}
+      reuse_run_id: ${{ steps.plan.outputs.reuse_run_id }}
+      reuse_tag: ${{ steps.plan.outputs.reuse_tag }}
     steps:
       # このリポジトリはSHA-256形式で、actions/checkout(git)が
       # "mismatched algorithms: client sha1; server sha256" で失敗するため、
@@ -120,19 +127,62 @@ jobs:
             fi
           fi
 
+          # マージ後のpushでは、PRでビルド済みの成果物を再利用できるか調べる。
+          # 条件: このコミットをマージしたPRがあり、マージ結果のツリーが
+          # PRヘッドと一致し、PRのrunが成功して成果物が残っていること
+          reuse_run_id=""
+          reuse_tag=""
+          if [ "$EVENT_NAME" = "push" ] && [ "$should_build" = "true" ]; then
+            pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+              --jq "[.[] | select(.merged_at != null and .base.ref == \"${branch}\" and .merge_commit_sha == \"${GITHUB_SHA}\")][0] // empty")"
+            if [ -n "$pr_json" ]; then
+              pr_number="$(printf '%s' "$pr_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["number"])')"
+              head_sha="$(printf '%s' "$pr_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')"
+              merge_tree="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.tree.sha')"
+              head_tree="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}" --jq '.commit.tree.sha')"
+              if [ "$merge_tree" = "$head_tree" ]; then
+                run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-release.yml/runs?event=pull_request&head_sha=${head_sha}&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')"
+                if [ -n "$run_id" ]; then
+                  # 必要な成果物が全部残っているか確認する
+                  artifact_names="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100" --jq '[.artifacts[] | select(.expired == false) | .name] | join(" ")')"
+                  required="dist-linux-x86_64 dist-macos-universal dist-windows-x86_64"
+                  if [ "$branch" = "master" ]; then
+                    required="${required} dist-macos-legacy-x86_64 dist-windows-legacy-x86_64 dist-windows-legacy-x86"
+                  fi
+                  reuse_ok=true
+                  for name in $required; do
+                    case " ${artifact_names} " in
+                      *" ${name} "*) ;;
+                      *) reuse_ok=false ;;
+                    esac
+                  done
+                  if [ "$reuse_ok" = "true" ]; then
+                    reuse_run_id="$run_id"
+                    reuse_tag="v${version}-pr${pr_number}-${head_sha:0:7}"
+                    echo "PR #${pr_number} の成果物(run ${run_id})を再利用します"
+                  fi
+                fi
+              else
+                echo "マージ結果のツリーがPRヘッドと違うため、ビルドし直します"
+              fi
+            fi
+          fi
+
           {
             echo "version=${version}"
             echo "tag=${tag}"
             echo "should_build=${should_build}"
             echo "prerelease=${prerelease}"
             echo "make_latest=${make_latest}"
+            echo "reuse_run_id=${reuse_run_id}"
+            echo "reuse_tag=${reuse_tag}"
           } >> "$GITHUB_OUTPUT"
           echo "branch=${branch} version=${version} tag=${tag} should_build=${should_build}"
 
   build:
     name: build (${{ matrix.name }})
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
+    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.reuse_run_id == ''
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -903,7 +953,13 @@ jobs:
   build-legacy:
     name: build-legacy (${{ matrix.name }})
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
+    # レガシーはmaster向けPRのみ。再利用が無いmaster pushでも
+    # Latestへ含めるためビルドする
+    if: >-
+      needs.prepare.outputs.should_build == 'true' &&
+      needs.prepare.outputs.reuse_run_id == '' &&
+      ((github.event_name == 'pull_request' && github.base_ref == 'master') ||
+       (github.event_name == 'push' && github.ref_name == 'master'))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -1031,18 +1087,54 @@ jobs:
   release:
     name: release
     needs: [prepare, build, build-legacy]
-    # リリース発行はpush時のみ。PRではビルドだけ回す
-    if: github.event_name == 'push' && needs.prepare.outputs.should_build == 'true'
+    # リリース発行はpush時のみ。PRではビルドだけ回す。
+    # 再利用時はbuildジョブがskippedになるためalways()で受ける
+    if: >-
+      always() && github.event_name == 'push' &&
+      needs.prepare.outputs.should_build == 'true' &&
+      (needs.prepare.outputs.reuse_run_id != '' ||
+       (needs.build.result == 'success' &&
+        (needs.build-legacy.result == 'success' ||
+         needs.build-legacy.result == 'skipped')))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: 成果物を集める
+      - name: 成果物を集める (このrun)
+        if: needs.prepare.outputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
+
+      - name: 成果物を集める (PRのrunから再利用)
+        if: needs.prepare.outputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ needs.prepare.outputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: 成果物名のタグをリリース用へ直す
+        if: needs.prepare.outputs.reuse_run_id != ''
+        shell: bash
+        env:
+          REUSE_TAG: ${{ needs.prepare.outputs.reuse_tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for f in dist/*; do
+            base="$(basename "$f")"
+            renamed="${base/${REUSE_TAG}/${TAG}}"
+            if [ "$base" != "$renamed" ]; then
+              mv "$f" "dist/${renamed}"
+            fi
+          done
+          ls dist/*
 
       # gh release createはタグが無ければAPIでタグを作成する(--targetで
       # 対象コミット指定)ため、gitチェックアウトは不要
