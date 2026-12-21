@@ -1560,6 +1560,7 @@ fn render_message_body(
 									"emoji-placeholder",
 								));
 								tag.set_background(Some("#808080"));
+							tag.set_paragraph_background(Some("#808080"));
 								tag.set_scale(1.8);
 								tag_table.add(&tag);
 								tag
