@@ -7133,7 +7133,7 @@ fn main() {
 			glib::ControlFlow::Break
 		});
 	}
-	splash_progress.set(0, "データベースを開く", 0.0, "rumichat.db", 0.0, "SQL読み込み");
+	splash_progress.set(0, "データベースを開く", 0, 2, "rumichat.db", 0.0, "SQL読み込み");
 	//スプラッシュが出た直後は2秒ほど待つ(wait中は進捗バーを出さない)
 	{
 		let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -7157,17 +7157,17 @@ fn main() {
 	//アプリ内SQLiteは設定ディレクトリに置く
 	//(Linux ~/.config/rumichat、macOS Library/Application Support/rumichat、
 	//Windows %APPDATA%\rumichat)
-	splash_progress.set(0, "マイグレーション", 0.5, "rumichat.db", 0.5, "SQL読み込み");
+	splash_progress.set(0, "マイグレーション", 1, 2, "rumichat.db", 0.0, "SQL読み込み");
 	let db = std::sync::Arc::new(
 		db::Db::open(&config.config_dir.join("rumichat.db"))
 			.or_else(|| db::Db::open(std::path::Path::new(":memory:")))
 			.expect("SQLiteを開けない"),
 	);
-	splash_progress.set(1, "描画初期化", 1.0, "GTK", 1.0, "Vulkan初期化");
-	splash_progress.set(2, "フォント登録", 0.0, "UDEV Gothic", 0.0, "アセット読み込み");
+	splash_progress.set(1, "描画初期化", 0, 1, "GTK", 0.0, "Vulkan初期化");
+	splash_progress.set(2, "フォント登録", 0, 1, "UDEV Gothic", 0.0, "アセット読み込み");
 	//絵文字データは毎回取得し、画像は未キャッシュ分だけ取得する
 	{
-		splash_progress.set(3, "絵文字データ", 0.0, "emoji.rumiserver.jp", 0.0, "データ取得");
+		splash_progress.set(3, "絵文字データ", 0, 2, "emoji.rumiserver.jp", 0.0, "データ取得");
 		pump_main_context();
 		let (progress_sender, progress_receiver) =
 			channel::<(String, usize, usize)>();
@@ -7184,10 +7184,14 @@ fn main() {
 					} else {
 						done as f64 / total as f64
 					};
+					//タスクは絵文字データ→絵文字画像の2つ。
+					//プログレスは今のタスクの件数進捗
+					let task_done = if label == "絵文字画像" { 1 } else { 0 };
 					splash_progress.set(
 						3,
 						&label,
-						ratio,
+						task_done,
+						2,
 						&format!("{}/{}", done, total),
 						ratio,
 						"データ取得",
@@ -7249,7 +7253,7 @@ fn main() {
 			}
 		}
 	}
-	splash_progress.set(4, "トークン読み込み", 0.0, "TOKEN", 0.0, "認証");
+	splash_progress.set(4, "トークン読み込み", 0, 1, "TOKEN", 0.0, "認証");
 	let seed = match net::token_load(&db, &config) {
 		Some(seed) => seed,
 		None => {
@@ -7286,7 +7290,7 @@ fn main() {
 	let auth = Auth { seed, fingerprint };
 
 	//待機表示しつつ認証確認とストリーミング接続
-	splash_progress.set(5, "認証確認と接続", 0.0, "ストリーミング", 0.0, "サーバー接続");
+	splash_progress.set(5, "認証確認と接続", 0, 1, "ストリーミング", 0.0, "サーバー接続");
 	pump_main_context();
 	//デバッグ用:スプラッシュを数秒見せる(メインコンテキストを回すのでGIFも回る)
 	{
@@ -7348,7 +7352,7 @@ fn main() {
 	let self_display_name = value_text(user_dict.get("NAME"))
 		.or_else(|| value_text(self_root.get("NAME")))
 		.unwrap_or_default();
-	splash_progress.set(6, "完了", 1.0, "完了", 1.0, "データ取得");
+	splash_progress.set(6, "完了", 1, 1, "完了", 1.0, "完了");
 	splash.destroy();
 
 	build_ui_and_run(config, db, auth, self_user_id, self_display_name, first_stream);
@@ -7368,7 +7372,23 @@ struct SplashProgress {
 	current_phase: std::cell::Cell<usize>,
 }
 impl SplashProgress {
-	fn set(&self, phase: usize, task_name: &str, task: f64, progress_name: &str, progress: f64, text: &str) {
+	//タスクバーはフェーズ内の完了タスク数/全タスク数、
+	//プログレスバーは今のタスクの進捗
+	fn set(
+		&self,
+		phase: usize,
+		task_name: &str,
+		task_done: usize,
+		task_total: usize,
+		progress_name: &str,
+		progress: f64,
+		text: &str,
+	) {
+		let task = if task_total == 0 {
+			1.0
+		} else {
+			task_done as f64 / task_total as f64
+		};
 		self.current_phase.set(phase);
 		for (index, block) in self.phase_block_list.iter().enumerate() {
 			block.remove_css_class("splash-phase-done");
@@ -7381,14 +7401,13 @@ impl SplashProgress {
 		}
 		self.task_bar.set_fraction(task.clamp(0.0, 1.0));
 		self.task_label.set_text(&format!(
-			"{} {}%",
-			task_name,
-			(task.clamp(0.0, 1.0) * 100.0) as i32
+			"{} ({}/{})",
+			task_name, task_done, task_total
 		));
 		self.progress_bar.set_fraction(progress.clamp(0.0, 1.0));
-		let _ = progress_name;
 		self.progress_label.set_text(&format!(
-			"{}%",
+			"{} {}%",
+			progress_name,
 			(progress.clamp(0.0, 1.0) * 100.0) as i32
 		));
 		self.label.set_text(text);
