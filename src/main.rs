@@ -4998,18 +4998,34 @@ fn select_group(app: &SharedApp, group_id: i64) {
 //入力欄の+ボタンのメニュー。グループバーの+(グループ作成等)とは別に作る
 //絵文字ピッカー。カテゴリ名→水平線→絵文字の並びをスクロール一覧に
 //繰り返し、絵文字をクリックすると入力欄のカーソル位置へ:名前:を入れる。
-//ボタンは背景なしで、画像サイズに合わせて左上から順に並べる
+//数千件のボタンを作ると重いので、1枚のDrawingAreaに
+//見えている範囲だけ描く仮想化方式にする(描画自体はGTKの
+//レンダラーがGPUでやる)
 fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	use std::sync::mpsc::channel;
+	const CELL: i32 = 34;
+	const WIDTH: i32 = 380;
+	const COLS: usize = (WIDTH / CELL) as usize;
+	const HEADER_HEIGHT: i32 = 26;
+	enum RowKind {
+		Header(String),
+		Items(Vec<emoji::EmojiInfo>),
+	}
+	struct Row {
+		y: i32,
+		height: i32,
+		kind: RowKind,
+	}
 	#[derive(Default)]
 	struct PickerState {
-		//(カテゴリ名, そのカテゴリの絵文字)
 		section_list: Vec<(String, Vec<emoji::EmojiInfo>)>,
-		//画像未差し替えのボタン(差し替え済み・失敗は外す)
-		button_list: Vec<(i64, gtk::Button)>,
+		row_list: Vec<Row>,
+		total_height: i32,
+		pixbuf_map: HashMap<i64, Option<gdk_pixbuf::Pixbuf>>,
+		hover_id: Option<i64>,
+		//描画時に画像が無かった件数。再描画タイマーの判断用
+		missing: usize,
 		loading: bool,
-		//検索等で描き直すたびに増やし、古い分割描画を止める
-		generation: u64,
 	}
 	let state = Rc::new(RefCell::new(PickerState::default()));
 	let popover = gtk::Popover::new();
@@ -5021,13 +5037,13 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	vbox.set_margin_bottom(8);
 	let search = gtk::Entry::new();
 	search.set_placeholder_text(Some("絵文字名で検索"));
-	//カテゴリの節を縦に積む箱。スクロールはこれ全体にかける
-	let section_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+	let area = gtk::DrawingArea::new();
+	area.set_size_request(WIDTH, 1);
 	let scroll = gtk::ScrolledWindow::new();
-	scroll.set_min_content_width(380);
+	scroll.set_min_content_width(WIDTH);
 	scroll.set_min_content_height(300);
 	scroll.set_max_content_height(300);
-	scroll.set_child(Some(&section_box));
+	scroll.set_child(Some(&area));
 	let status = gtk::Label::new(Some("読み込み中…"));
 	status.set_halign(gtk::Align::Start);
 	pack_start(&vbox, &search, false, false, 0);
@@ -5035,147 +5051,236 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	pack_start(&vbox, &status, false, false, 0);
 	popover.set_child(Some(&vbox));
 
-	//絵文字1個分のボタン。背景なし・画像サイズぴったり
-	let make_button: Rc<dyn Fn(&emoji::EmojiInfo) -> gtk::Button> = {
-		let app = app.clone();
+	//座標から絵文字を引く(クリックとホバー共用)
+	let item_at: Rc<dyn Fn(f64, f64) -> Option<emoji::EmojiInfo>> = {
 		let state = state.clone();
-		let popover = popover.clone();
-		Rc::new(move |item| {
-			let item_button = gtk::Button::new();
-			item_button.add_css_class("emoji-picker-item");
-			item_button.set_has_frame(false);
-			item_button.set_tooltip_text(Some(&item.name));
-			match emoji_image_cached(item.id) {
-				Some(Some(pixbuf)) => {
-					item_button.set_child(Some(&make_icon_image(&pixbuf)));
+		Rc::new(move |x, y| {
+			let borrowed = state.borrow();
+			for row in &borrowed.row_list {
+				if y < row.y as f64 || y >= (row.y + row.height) as f64 {
+					continue;
 				}
-				_ => {
-					//画像が届くまでは画像と同じ大きさの空枠で場所を取る
-					let placeholder = gtk::Image::new();
-					placeholder.set_pixel_size(EMOJI_DISPLAY_SIZE);
-					placeholder.set_size_request(
-						EMOJI_DISPLAY_SIZE,
-						EMOJI_DISPLAY_SIZE,
-					);
-					item_button.set_child(Some(&placeholder));
-					ensure_emoji_image(&app, item.id);
-					state
-						.borrow_mut()
-						.button_list
-						.push((item.id, item_button.clone()));
+				if let RowKind::Items(item_list) = &row.kind {
+					let col = (x as i32) / CELL;
+					if col < 0 || col as usize >= COLS {
+						return None;
+					}
+					return item_list.get(col as usize).cloned();
 				}
+				return None;
 			}
-			let app_insert = app.clone();
-			let popover_insert = popover.clone();
-			let name = item.name.clone();
-			item_button.connect_clicked(move |_| {
-				let entry = app_insert.borrow().entry.clone();
-				entry
-					.buffer()
-					.insert_at_cursor(&format!(":{}:", name));
-				popover_insert.popdown();
-				entry.grab_focus();
-			});
-			item_button
+			None
 		})
 	};
 
-	//全カテゴリを検索語で絞って節ごとに並べ直す。
-	//絵文字は数千件あるので、ボタン生成は少しずつ分割して
-	//UIを固まらせない(検索し直したら古い分は捨てる)
+	//見えている範囲だけ描く
+	{
+		let state = state.clone();
+		let app = app.clone();
+		area.set_draw_func(move |area, cr, _width, _height| {
+			let (_x1, y1, _x2, y2) = match cr.clip_extents() {
+				Ok(extents) => extents,
+				Err(_) => (0.0, 0.0, WIDTH as f64, f64::MAX),
+			};
+			#[allow(deprecated)]
+			let color = area.style_context().color();
+			let mut borrowed = state.borrow_mut();
+			borrowed.missing = 0;
+			//描画中にensure_emoji_imageを呼ぶので、
+			//先に見えている行だけ複製して借用を離す
+			let visible_list: Vec<(i32, i32, Option<String>, Vec<emoji::EmojiInfo>)> =
+				borrowed
+					.row_list
+					.iter()
+					.filter(|row| {
+						(row.y + row.height) as f64 >= y1 && (row.y as f64) <= y2
+					})
+					.map(|row| match &row.kind {
+						RowKind::Header(name) => {
+							(row.y, row.height, Some(name.clone()), Vec::new())
+						}
+						RowKind::Items(item_list) => {
+							(row.y, row.height, None, item_list.clone())
+						}
+					})
+					.collect();
+			let hover_id = borrowed.hover_id;
+			drop(borrowed);
+			for (y, _height, header, item_list) in visible_list {
+				if let Some(name) = header {
+					cr.set_source_rgba(
+						color.red() as f64,
+						color.green() as f64,
+						color.blue() as f64,
+						color.alpha() as f64,
+					);
+					let layout = area.create_pango_layout(Some(&name));
+					let mut desc = pango::FontDescription::new();
+					desc.set_weight(pango::Weight::Bold);
+					layout.set_font_description(Some(&desc));
+					cr.move_to(2.0, (y + 4) as f64);
+					pangocairo::functions::show_layout(cr, &layout);
+					//水平線
+					cr.set_source_rgba(
+						color.red() as f64,
+						color.green() as f64,
+						color.blue() as f64,
+						0.3,
+					);
+					cr.set_line_width(1.0);
+					cr.move_to(0.0, (y + HEADER_HEIGHT - 3) as f64 + 0.5);
+					cr.line_to(WIDTH as f64, (y + HEADER_HEIGHT - 3) as f64 + 0.5);
+					let _ = cr.stroke();
+					continue;
+				}
+				for (col, item) in item_list.iter().enumerate() {
+					let cell_x = col as i32 * CELL;
+					if hover_id == Some(item.id) {
+						cr.set_source_rgba(
+							color.red() as f64,
+							color.green() as f64,
+							color.blue() as f64,
+							0.12,
+						);
+						cr.rectangle(
+							cell_x as f64,
+							y as f64,
+							CELL as f64,
+							CELL as f64,
+						);
+						let _ = cr.fill();
+					}
+					//画像はキャッシュし、無ければ取得を頼んで空枠のまま
+					let pixbuf = {
+						let mut borrowed = state.borrow_mut();
+						match borrowed.pixbuf_map.get(&item.id) {
+							Some(pixbuf) => pixbuf.clone(),
+							None => match emoji_image_cached(item.id) {
+								Some(pixbuf) => {
+									borrowed
+										.pixbuf_map
+										.insert(item.id, pixbuf.clone());
+									pixbuf
+								}
+								None => {
+									borrowed.missing += 1;
+									None
+								}
+							},
+						}
+					};
+					match pixbuf {
+						Some(pixbuf) => {
+							let offset = (CELL - EMOJI_DISPLAY_SIZE) / 2;
+							cr.set_source_pixbuf(
+								&pixbuf,
+								(cell_x + offset) as f64,
+								(y + offset) as f64,
+							);
+							let _ = cr.paint();
+						}
+						None => {
+							ensure_emoji_image(&app, item.id);
+						}
+					}
+				}
+			}
+		});
+	}
+
+	//クリックで挿入
+	{
+		let app = app.clone();
+		let popover = popover.clone();
+		let item_at = item_at.clone();
+		let click = gtk::GestureClick::new();
+		click.connect_pressed(move |_, _, x, y| {
+			if let Some(item) = item_at(x, y) {
+				let entry = app.borrow().entry.clone();
+				entry
+					.buffer()
+					.insert_at_cursor(&format!(":{}:", item.name));
+				popover.popdown();
+				entry.grab_focus();
+			}
+		});
+		area.add_controller(click);
+	}
+	//ホバーで名前をツールチップに出す
+	{
+		let state = state.clone();
+		let area_weak = area.downgrade();
+		let item_at = item_at.clone();
+		let motion = gtk::EventControllerMotion::new();
+		motion.connect_motion(move |_, x, y| {
+			let item = item_at(x, y);
+			let hover_id = item.as_ref().map(|item| item.id);
+			if state.borrow().hover_id != hover_id {
+				state.borrow_mut().hover_id = hover_id;
+				if let Some(area) = area_weak.upgrade() {
+					area.set_tooltip_text(
+						item.as_ref().map(|item| item.name.as_str()),
+					);
+					area.queue_draw();
+				}
+			}
+		});
+		area.add_controller(motion);
+	}
+
+	//検索語で絞って行レイアウトを作り直す(描画は仮想化済み)
 	let render_items: Rc<dyn Fn()> = {
 		let state = state.clone();
-		let section_box = section_box.clone();
 		let search = search.clone();
 		let status = status.clone();
-		let popover = popover.clone();
-		let make_button = make_button.clone();
+		let area = area.clone();
 		Rc::new(move || {
-			while let Some(child) = section_box.first_child() {
-				section_box.remove(&child);
-			}
-			let generation = {
-				let mut borrowed = state.borrow_mut();
-				borrowed.generation += 1;
-				borrowed.button_list.clear();
-				borrowed.generation
-			};
 			let query = search.text().to_string().to_lowercase();
-			//節の見出しと水平線は先に全部置き、絵文字だけ後から流し込む
-			let mut queue: std::collections::VecDeque<(
-				gtk::FlowBox,
-				emoji::EmojiInfo,
-			)> = std::collections::VecDeque::new();
+			let mut total = 0usize;
 			{
-				let borrowed = state.borrow();
+				let mut borrowed = state.borrow_mut();
+				let mut row_list = Vec::new();
+				let mut y = 0i32;
 				for (category_name, item_list) in &borrowed.section_list {
-					let shown_list: Vec<&emoji::EmojiInfo> = item_list
+					let shown_list: Vec<emoji::EmojiInfo> = item_list
 						.iter()
 						.filter(|item| {
 							query.is_empty()
 								|| item.name.to_lowercase().contains(&query)
 						})
+						.cloned()
 						.collect();
 					if shown_list.is_empty() {
 						continue;
 					}
-					let header = gtk::Label::new(Some(category_name));
-					header.add_css_class("emoji-picker-category");
-					header.set_halign(gtk::Align::Start);
-					header.set_margin_top(6);
-					pack_start(&section_box, &header, false, false, 0);
-					let separator =
-						gtk::Separator::new(gtk::Orientation::Horizontal);
-					pack_start(&section_box, &separator, false, false, 0);
-					//画像サイズに合わせて左上から順に詰める。
-					//homogeneousを切ってボタン本来の大きさで並べる
-					let flow = gtk::FlowBox::new();
-					flow.set_homogeneous(false);
-					flow.set_min_children_per_line(1);
-					flow.set_max_children_per_line(32);
-					flow.set_column_spacing(2);
-					flow.set_row_spacing(2);
-					flow.set_selection_mode(gtk::SelectionMode::None);
-					flow.set_valign(gtk::Align::Start);
-					pack_start(&section_box, &flow, false, false, 0);
-					for item in shown_list {
-						queue.push_back((flow.clone(), item.clone()));
+					total += shown_list.len();
+					row_list.push(Row {
+						y,
+						height: HEADER_HEIGHT,
+						kind: RowKind::Header(category_name.clone()),
+					});
+					y += HEADER_HEIGHT;
+					for chunk in shown_list.chunks(COLS) {
+						row_list.push(Row {
+							y,
+							height: CELL,
+							kind: RowKind::Items(chunk.to_vec()),
+						});
+						y += CELL;
 					}
 				}
+				borrowed.row_list = row_list;
+				borrowed.total_height = y;
+				area.set_size_request(WIDTH, y.max(1));
 			}
-			let total = queue.len();
 			if state.borrow().loading {
 				status.set_text("読み込み中…");
 			} else {
 				status.set_text(&format!("{}件", total));
 			}
-			if queue.is_empty() {
-				return;
-			}
-			let queue = Rc::new(RefCell::new(queue));
-			let popover_weak = popover.downgrade();
-			let state = state.clone();
-			let make_button = make_button.clone();
-			glib::timeout_add_local(Duration::from_millis(16), move || {
-				if popover_weak.upgrade().is_none()
-					|| state.borrow().generation != generation
-				{
-					return glib::ControlFlow::Break;
-				}
-				let mut queue = queue.borrow_mut();
-				for _ in 0..200 {
-					match queue.pop_front() {
-						Some((flow, item)) => {
-							flow.insert(&make_button(&item), -1);
-						}
-						None => return glib::ControlFlow::Break,
-					}
-				}
-				glib::ControlFlow::Continue
-			});
+			area.queue_draw();
 		})
 	};
-
 	{
 		let render_items = render_items.clone();
 		search.connect_changed(move |_| render_items());
@@ -5227,35 +5332,21 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 		});
 	}
 
-	//画像が届いたボタンから順に画像へ差し替える。
-	//差し替え済みと取得失敗は待ち行列から外して走査を軽くする
+	//画像が届いたら描き直す(不足がある間だけ)
 	{
 		let state = state.clone();
 		let popover_weak = popover.downgrade();
-		glib::timeout_add_local(Duration::from_millis(100), move || {
+		let area_weak = area.downgrade();
+		glib::timeout_add_local(Duration::from_millis(200), move || {
 			let popover = match popover_weak.upgrade() {
 				Some(popover) => popover,
 				None => return glib::ControlFlow::Break,
 			};
-			if popover.is_visible() == false {
-				return glib::ControlFlow::Continue;
-			}
-			let pending_list =
-				std::mem::take(&mut state.borrow_mut().button_list);
-			let mut rest_list = Vec::new();
-			for (id, item_button) in pending_list {
-				match emoji_image_cached(id) {
-					Some(Some(pixbuf)) => {
-						item_button
-							.set_child(Some(&make_icon_image(&pixbuf)));
-					}
-					//取得失敗は空枠のまま確定
-					Some(None) => {}
-					None => rest_list.push((id, item_button)),
+			if popover.is_visible() && state.borrow().missing > 0 {
+				if let Some(area) = area_weak.upgrade() {
+					area.queue_draw();
 				}
 			}
-			//走査中に分割描画で増えた分と合わせる
-			state.borrow_mut().button_list.extend(rest_list);
 			glib::ControlFlow::Continue
 		});
 	}
@@ -7379,6 +7470,7 @@ struct SplashProgress {
 	current_phase: std::cell::Cell<usize>,
 }
 impl SplashProgress {
+	#[allow(clippy::too_many_arguments)]
 	//タスクバーはフェーズ内の完了タスク数/全タスク数、
 	//プログレスバーは今のタスクの進捗
 	fn set(
@@ -7756,9 +7848,6 @@ fn build_ui_and_run(
 		#pending-file-preview-text { font-family: monospace; font-size: 7pt; background-color: #fff; color: #222; border-radius: 4px; padding: 4px; }\n\
 		#video-play-mark { font-size: 28pt; color: white; text-shadow: 0 0 6px black; }\n\
 		#theme-card-selected { border: 2px solid currentColor; }\n\
-		button.emoji-picker-item { background: none; background-image: none; border: none; box-shadow: none; padding: 2px; min-width: 0; min-height: 0; }\n\
-		button.emoji-picker-item:hover { background: alpha(currentColor, 0.10); }\n\
-		.emoji-picker-category { font-weight: bold; }\n\
 		paned > separator { background: transparent; border: none; box-shadow: none; min-width: 0px; min-height: 8px; }\n",
 	);
 	if let Some(display) = gdk::Display::default() {
