@@ -1462,13 +1462,6 @@ fn make_static_emoji_paintable(
 	paintable
 }
 
-fn make_placeholder_paintable() -> EmojiPaintable {
-	use gtk::subclass::prelude::ObjectSubclassIsExt;
-	let paintable: EmojiPaintable = glib::Object::new();
-	paintable.imp().placeholder.set(true);
-	paintable
-}
-
 //メッセージ本文をTextViewへ描く。:ID:は絵文字画像に置き換え、
 //まだ取得できていない分は:ID:のまま出して取得を開始する。
 //戻り値は取得が必要な絵文字ID一覧
@@ -1557,7 +1550,7 @@ fn render_message_body(
 							missing_list.push(id);
 						}
 						let start = buffer.end_iter().offset();
-						buffer.insert(&mut buffer.end_iter(), "■");
+						buffer.insert(&mut buffer.end_iter(), "   ");
 						let tag_table = buffer.tag_table();
 						let tag = match tag_table.lookup("emoji-placeholder")
 						{
@@ -1566,7 +1559,7 @@ fn render_message_body(
 								let tag = gtk::TextTag::new(Some(
 									"emoji-placeholder",
 								));
-								tag.set_foreground(Some("#808080"));
+								tag.set_background(Some("#808080"));
 								tag.set_scale(1.8);
 								tag_table.add(&tag);
 								tag
