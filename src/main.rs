@@ -5423,6 +5423,8 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 	let popover = gtk::Popover::new();
 	popover.set_parent(button);
 	let vbox = gtk::Box::new(gtk::Orientation::Vertical, 6);
+	//中身で横幅が変わらないよう固定する
+	vbox.set_size_request(WIDTH + 16, -1);
 	vbox.set_margin_start(8);
 	vbox.set_margin_end(8);
 	vbox.set_margin_top(8);
@@ -5443,6 +5445,8 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 			let row_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
 			let header = gtk::Label::new(None);
 			header.set_halign(gtk::Align::Start);
+			header.set_ellipsize(pango::EllipsizeMode::End);
+			header.set_max_width_chars(40);
 			header.set_margin_top(6);
 			let attr_list = pango::AttrList::new();
 			attr_list.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
@@ -5608,6 +5612,7 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 		});
 	}
 	let list_view = gtk::ListView::new(Some(selection), Some(factory));
+	list_view.set_size_request(WIDTH, -1);
 	list_view.set_single_click_activate(false);
 	let scroll = gtk::ScrolledWindow::new();
 	scroll.set_min_content_width(WIDTH);
