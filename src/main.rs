@@ -5683,12 +5683,12 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 				let mut rest_list = Vec::new();
 				let mut seen = HashSet::new();
 				for (weak, id, name) in animated_list {
-					if seen.insert((weak.as_ptr() as usize, id)) == false {
-						continue;
-					}
 					let Some(picture) = weak.upgrade() else {
 						continue;
 					};
+					if seen.insert((picture.as_ptr() as usize, id)) == false {
+						continue;
+					}
 					if picture.widget_name().as_str() != name {
 						continue;
 					}
