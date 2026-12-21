@@ -5038,7 +5038,28 @@ fn select_group(app: &SharedApp, group_id: i64) {
 //繰り返し、絵文字をクリックすると入力欄のカーソル位置へ:名前:を入れる。
 //数千件あるので、1行(見出し or 絵文字11個)を1項目とする
 //ListViewでウィジェットを使い回す仮想化方式にする
+thread_local! {
+	//ピッカーは一度作ったら使い回す。開くたびに作り直すと
+	//サーフェス初期化や一覧構築で遅くなるため
+	static EMOJI_PICKER_POPOVER: RefCell<Option<gtk::Popover>> =
+		RefCell::new(None);
+}
+
 fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
+	let popover = build_emoji_picker(app, button);
+	if popover.parent().as_ref() != Some(button.upcast_ref::<gtk::Widget>()) {
+		popover.unparent();
+		popover.set_parent(button);
+	}
+	popover.popup();
+}
+
+fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
+	if let Some(popover) =
+		EMOJI_PICKER_POPOVER.with(|stored| stored.borrow().clone())
+	{
+		return popover;
+	}
 	use std::sync::mpsc::channel;
 	const CELL: i32 = 34;
 	const WIDTH: i32 = 380;
@@ -5378,7 +5399,10 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 		});
 	}
 
-	popover.popup();
+	EMOJI_PICKER_POPOVER.with(|stored| {
+		*stored.borrow_mut() = Some(popover.clone());
+	});
+	popover
 }
 
 fn show_entry_plus_menu(app: &SharedApp, button: &gtk::Button) {
@@ -8286,7 +8310,21 @@ fn build_ui_and_run(
 	let app_plus = app.clone();
 	plus_button.connect_clicked(move |button| show_entry_plus_menu(&app_plus, button));
 	let app_emoji = app.clone();
-	emoji_button.connect_clicked(move |button| show_emoji_picker(&app_emoji, button));
+	{
+		let app_emoji = app_emoji.clone();
+		let emoji_button = emoji_button.clone();
+		emoji_button.connect_clicked(move |button| {
+			show_emoji_picker(&app_emoji, button)
+		});
+	}
+	//初回オープンも速くするため、暇なときに先に作っておく
+	{
+		let app_prewarm = app.clone();
+		let button_prewarm = emoji_button.clone();
+		glib::idle_add_local_once(move || {
+			let _ = build_emoji_picker(&app_prewarm, &button_prewarm);
+		});
+	}
 	//入力されたUnicode絵文字を:名前:へ変換する(IME変換中は触らない)
 	{
 		let converting = Rc::new(Cell::new(false));
