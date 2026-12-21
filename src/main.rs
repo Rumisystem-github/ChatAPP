@@ -1198,7 +1198,9 @@ fn emoji_placeholder_texture() -> gdk::Texture {
 			EMOJI_DISPLAY_SIZE,
 		)
 		.expect("placeholder pixbuf");
-		pixbuf.fill(0x808080aa);
+		//テクスチャは乗算済みアルファ前提なので、RGBもアルファ分だけ暗くする。
+		//そうしないと環境によって透明になって空白に見える
+		pixbuf.fill(0x555555aa);
 		let texture = gdk::Texture::for_pixbuf(&pixbuf);
 		*borrowed = Some(texture.clone());
 		texture
