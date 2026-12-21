@@ -1550,7 +1550,7 @@ fn render_message_body(
 							missing_list.push(id);
 						}
 						let start = buffer.end_iter().offset();
-						buffer.insert(&mut buffer.end_iter(), "   ");
+						buffer.insert(&mut buffer.end_iter(), "\u{00a0}\u{00a0}\u{00a0}");
 						let tag_table = buffer.tag_table();
 						let tag = match tag_table.lookup("emoji-placeholder")
 						{
