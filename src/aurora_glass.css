@@ -186,7 +186,7 @@ paned > separator {
 }
 
 /*メッセージ本文(TextView)は枠なし・透明でラベルのように見せる*/
-#message-body, #message-body text {
+#message-body {
 	background: transparent;
 	border: none;
 }
