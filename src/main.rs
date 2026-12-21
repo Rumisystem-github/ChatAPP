@@ -1550,7 +1550,7 @@ fn render_message_body(
 							missing_list.push(id);
 						}
 						let start = buffer.end_iter().offset();
-						buffer.insert(&mut buffer.end_iter(), "\u{00a0}\u{00a0}\u{00a0}");
+						buffer.insert(&mut buffer.end_iter(), &format!(":{}:", id));
 						let tag_table = buffer.tag_table();
 						let tag = match tag_table.lookup("emoji-placeholder")
 						{
@@ -1559,8 +1559,7 @@ fn render_message_body(
 								let tag = gtk::TextTag::new(Some(
 									"emoji-placeholder",
 								));
-								tag.set_background(Some("#808080"));
-							tag.set_paragraph_background(Some("#808080"));
+								tag.set_foreground(Some("#808080"));
 								tag.set_scale(1.8);
 								tag_table.add(&tag);
 								tag
