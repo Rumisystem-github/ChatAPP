@@ -1243,8 +1243,14 @@ fn ensure_emoji_image(app: &SharedApp, emoji_id: i64) {
 		borrowed.job_sender.clone()
 	};
 	std::thread::spawn(move || {
-		let data = emoji::lookup_by_id(emoji_id)
-			.and_then(|info| net::http_get_url(&info.url));
+		//ディスクキャッシュ優先。無ければ取得してキャッシュへ入れる
+		let data = emoji::image_cache_read(emoji_id).or_else(|| {
+			let info = emoji::registry_by_id(emoji_id)
+				.or_else(|| emoji::lookup_by_id(emoji_id))?;
+			let data = net::http_get_url(&info.url)?;
+			emoji::image_cache_write(emoji_id, &data);
+			Some(data)
+		});
 		let _ = sender.send(Job::EmojiImage(emoji_id, data));
 	});
 }
@@ -5137,6 +5143,13 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 			});
 		}
 		Rc::new(move |category_id| {
+			if emoji::registry_loaded() {
+				state.borrow_mut().item_list =
+					emoji::registry_category_items(category_id);
+				state.borrow_mut().loading = false;
+				render_items();
+				return;
+			}
 			state.borrow_mut().loading = true;
 			render_items();
 			let sender = sender.clone();
@@ -5167,8 +5180,20 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 		search.connect_changed(move |_| render_items());
 	}
 
-	//カテゴリ一覧の取得
-	{
+	//カテゴリ一覧の取得(起動時に取得済みならそれを使う)
+	if emoji::registry_loaded() {
+		let list = emoji::registry_category_list();
+		let name_list: Vec<&str> =
+			list.iter().map(|(_, name)| name.as_str()).collect();
+		category_dropdown.set_model(Some(&gtk::StringList::new(&name_list)));
+		let first_id = list.first().map(|(id, _)| *id);
+		state.borrow_mut().category_list = list;
+		if let Some(first_id) = first_id {
+			state.borrow_mut().item_list =
+				emoji::registry_category_items(first_id);
+			render_items();
+		}
+	} else {
 		let (sender, receiver) = channel::<Vec<(i64, String)>>();
 		std::thread::spawn(move || {
 			let _ = sender.send(emoji::category_list());
@@ -7140,6 +7165,42 @@ fn main() {
 	);
 	splash_progress.set(1, "描画初期化", 1.0, "GTK", 1.0, "Vulkan初期化");
 	splash_progress.set(2, "フォント登録", 0.0, "UDEV Gothic", 0.0, "アセット読み込み");
+	//絵文字データは毎回取得し、画像は未キャッシュ分だけ取得する
+	{
+		splash_progress.set(3, "絵文字データ", 0.0, "emoji.rumiserver.jp", 0.0, "データ取得");
+		pump_main_context();
+		let (progress_sender, progress_receiver) =
+			channel::<(String, usize, usize)>();
+		std::thread::spawn(move || {
+			emoji::startup_fetch(|label, done, total| {
+				let _ = progress_sender.send((label.to_string(), done, total));
+			});
+		});
+		loop {
+			match progress_receiver.try_recv() {
+				Ok((label, done, total)) => {
+					let ratio = if total == 0 {
+						1.0
+					} else {
+						done as f64 / total as f64
+					};
+					splash_progress.set(
+						3,
+						&label,
+						ratio,
+						&format!("{}/{}", done, total),
+						ratio,
+						"データ取得",
+					);
+					glib::MainContext::default().iteration(true);
+				}
+				Err(std::sync::mpsc::TryRecvError::Empty) => {
+					glib::MainContext::default().iteration(true);
+				}
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+			}
+		}
+	}
 	//TPM無し警告(初回のみ)
 	if net::tpm_device().is_none()
 		&& db.setting_get("no_tpm_warned").is_none()

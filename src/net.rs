@@ -478,6 +478,16 @@ pub fn http_request(
 	http_request_typed(base_url, method, path, body, extra_header_list, "application/rsdf", 10)
 }
 
+//Acceptを指定する版(絵文字サーバーはRSDFだとシステムエラーになるためXMLで取る)
+pub fn http_request_accept(
+	base_url: &str,
+	method: &str,
+	path: &str,
+	accept: &str,
+) -> Option<HttpResponse> {
+	http_request_limited(base_url, method, path, None, &[], "application/rsdf", 30, None, accept)
+}
+
 //Content-Typeとタイムアウトを指定する版(ファイルの分割アップロード用)
 pub fn http_request_typed(
 	base_url: &str,
@@ -497,6 +507,7 @@ pub fn http_request_typed(
 		content_type,
 		timeout_sec,
 		None,
+		"application/rsdf",
 	)
 }
 
@@ -512,6 +523,7 @@ fn http_request_limited(
 	content_type: &str,
 	timeout_sec: u64,
 	max_body_len: Option<usize>,
+	accept: &str,
 ) -> Option<HttpResponse> {
 	let (tls, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
 		(true, rest)
@@ -540,8 +552,8 @@ fn http_request_limited(
 	};
 	let mut stream = connect(host, port, tls, timeout_sec)?;
 	let mut request = format!(
-		"{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/rsdf\r\nConnection: close\r\n",
-		method, path, authority
+		"{} {} HTTP/1.1\r\nHost: {}\r\nAccept: {}\r\nConnection: close\r\n",
+		method, path, authority, accept
 	);
 	if let Some(body) = body {
 		request.push_str(&format!(
@@ -682,6 +694,7 @@ pub fn http_get_url_head(url: &str, max_len: usize) -> Option<Vec<u8>> {
 			"application/rsdf",
 			10,
 			Some(max_len),
+			"application/rsdf",
 		)?;
 		if [301, 302, 303, 307, 308].contains(&response.status) {
 			match response.location {
