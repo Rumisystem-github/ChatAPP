@@ -332,7 +332,7 @@ pub fn image_cache_write(id: i64, data: &[u8]) {
 pub fn thumbnail_path(id: i64) -> std::path::PathBuf {
 	net::cache_dir()
 		.join("emoji")
-		.join(format!("{}.png", id))
+		.join(format!("{}.thumb.png", id))
 }
 
 pub fn thumbnail_read(id: i64) -> Option<Vec<u8>> {
@@ -357,11 +357,13 @@ fn pixbuf_thumbnail_png(data: &[u8]) -> Option<Vec<u8>> {
 	use gdk_pixbuf::prelude::PixbufLoaderExt;
 	let loader = gdk_pixbuf::PixbufLoader::new();
 	loader.connect_size_prepared(|loader, width, height| {
-		if width > THUMBNAIL_SIZE || height > THUMBNAIL_SIZE {
-			let ratio = f64::min(
-				THUMBNAIL_SIZE as f64 / width as f64,
-				THUMBNAIL_SIZE as f64 / height as f64,
-			);
+		//高さ基準。横に大きい絵文字は横に大きいままにする
+		//(横は高さの8倍まで)
+		let ratio = f64::min(
+			THUMBNAIL_SIZE as f64 / height as f64,
+			(THUMBNAIL_SIZE * 8) as f64 / width as f64,
+		);
+		if (ratio - 1.0).abs() > f64::EPSILON {
 			loader.set_size(
 				((width as f64 * ratio) as i32).max(1),
 				((height as f64 * ratio) as i32).max(1),
@@ -415,8 +417,8 @@ fn svg_thumbnail_png(data: &[u8]) -> Option<Vec<u8>> {
 	.ok()?;
 	let size = tree.size();
 	let scale = f64::min(
-		THUMBNAIL_SIZE as f64 / size.width() as f64,
 		THUMBNAIL_SIZE as f64 / size.height() as f64,
+		(THUMBNAIL_SIZE * 8) as f64 / size.width() as f64,
 	) as f32;
 	let width = ((size.width() * scale).ceil() as u32).max(1);
 	let height = ((size.height() * scale).ceil() as u32).max(1);
@@ -447,13 +449,11 @@ fn webp_thumbnail_png(data: &[u8]) -> Option<Vec<u8>> {
 		height as i32,
 		width as i32 * channels,
 	);
-	let scaled = if width as i32 > THUMBNAIL_SIZE
-		|| height as i32 > THUMBNAIL_SIZE
-	{
-		let ratio = f64::min(
-			THUMBNAIL_SIZE as f64 / width as f64,
-			THUMBNAIL_SIZE as f64 / height as f64,
-		);
+	let ratio = f64::min(
+		THUMBNAIL_SIZE as f64 / height as f64,
+		(THUMBNAIL_SIZE * 8) as f64 / width as f64,
+	);
+	let scaled = if (ratio - 1.0).abs() > f64::EPSILON {
 		pixbuf.scale_simple(
 			((width as f64 * ratio) as i32).max(1),
 			((height as f64 * ratio) as i32).max(1),

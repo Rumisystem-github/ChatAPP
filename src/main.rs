@@ -1276,10 +1276,9 @@ fn build_emoji_animation(
 			);
 			//表示28pxの2倍まで縮小する
 			let ratio = f64::min(
-				56.0 / frame.width as f64,
 				56.0 / frame.height as f64,
-			)
-			.min(1.0);
+				448.0 / frame.width as f64,
+			);
 			let scaled_width = ((frame.width as f64 * ratio) as i32).max(1);
 			let scaled_height =
 				((frame.height as f64 * ratio) as i32).max(1);
@@ -6402,7 +6401,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 			let pixbuf = data.and_then(|data| {
 				use gdk_pixbuf::prelude::PixbufLoaderExt;
 				let loader =
-					scaled_pixbuf_loader(EMOJI_DISPLAY_SIZE, EMOJI_DISPLAY_SIZE);
+					scaled_pixbuf_loader(EMOJI_DISPLAY_SIZE * 8, EMOJI_DISPLAY_SIZE);
 				if loader.write(&data).is_ok() && loader.close().is_ok() {
 					loader.pixbuf()
 				} else {
