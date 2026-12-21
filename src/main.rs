@@ -1154,6 +1154,44 @@ fn emoji_image_cached(id: i64) -> Option<Option<gdk_pixbuf::Pixbuf>> {
 	EMOJI_IMAGE_CACHE.with(|cache| cache.borrow().get(&id).cloned())
 }
 
+thread_local! {
+	static EMOJI_TEXTURE_CACHE: RefCell<HashMap<i64, Option<gdk::Texture>>> =
+		RefCell::new(HashMap::new());
+}
+
+//絵文字テクスチャを取る。サムネイルPNGがあればその場で読んで
+//デコードする(56px PNGなので速い)。無ければNoneで、
+//呼び出し側がensure_emoji_imageで非同期取得する
+fn emoji_texture(id: i64) -> Option<gdk::Texture> {
+	if let Some(texture) =
+		EMOJI_TEXTURE_CACHE.with(|cache| cache.borrow().get(&id).cloned())
+	{
+		return texture;
+	}
+	let pixbuf = match emoji_image_cached(id) {
+		Some(pixbuf) => pixbuf,
+		None => {
+			let data = emoji::thumbnail_read(id)?;
+			use gdk_pixbuf::prelude::PixbufLoaderExt;
+			let loader =
+				scaled_pixbuf_loader(EMOJI_DISPLAY_SIZE, EMOJI_DISPLAY_SIZE);
+			if loader.write(&data).is_err() || loader.close().is_err() {
+				return None;
+			}
+			let pixbuf = loader.pixbuf();
+			EMOJI_IMAGE_CACHE.with(|cache| {
+				cache.borrow_mut().insert(id, pixbuf.clone());
+			});
+			pixbuf
+		}
+	};
+	let texture = pixbuf.map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf));
+	EMOJI_TEXTURE_CACHE.with(|cache| {
+		cache.borrow_mut().insert(id, texture.clone());
+	});
+	texture
+}
+
 //メッセージ本文をTextViewへ描く。:ID:は絵文字画像に置き換え、
 //まだ取得できていない分は:ID:のまま出して取得を開始する。
 //戻り値は取得が必要な絵文字ID一覧
@@ -5013,7 +5051,6 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 	#[derive(Default)]
 	struct PickerState {
 		section_list: Vec<(String, Vec<emoji::EmojiInfo>)>,
-		texture_map: HashMap<i64, Option<gdk::Texture>>,
 		//bind時に画像が無かった件数。再bindタイマーの判断用
 		missing: usize,
 		loading: bool,
@@ -5136,37 +5173,12 @@ fn show_emoji_picker(app: &SharedApp, button: &gtk::Button) {
 								picture.set_visible(true);
 								picture.set_widget_name(&item.name);
 								picture.set_tooltip_text(Some(&item.name));
-								let texture = {
-									let mut borrowed = state.borrow_mut();
-									match borrowed.texture_map.get(&item.id) {
-										Some(texture) => texture.clone(),
-										None => {
-											match emoji_image_cached(item.id) {
-												Some(Some(pixbuf)) => {
-													let texture =
-														gdk::Texture::for_pixbuf(
-															&pixbuf,
-														);
-													borrowed.texture_map.insert(
-														item.id,
-														Some(texture.clone()),
-													);
-													Some(texture)
-												}
-												Some(None) => {
-													borrowed
-														.texture_map
-														.insert(item.id, None);
-													None
-												}
-												None => {
-													borrowed.missing += 1;
-													None
-												}
-											}
-										}
-									}
-								};
+								let texture = emoji_texture(item.id);
+								if texture.is_none()
+									&& emoji_image_cached(item.id).is_none()
+								{
+									state.borrow_mut().missing += 1;
+								}
 								match texture {
 									Some(texture) => {
 										picture.set_paintable(Some(&texture));
@@ -5879,6 +5891,9 @@ fn handle_job(app: &SharedApp, job: Job) {
 			});
 			EMOJI_IMAGE_CACHE.with(|cache| {
 				cache.borrow_mut().insert(emoji_id, pixbuf);
+			});
+			EMOJI_TEXTURE_CACHE.with(|cache| {
+				cache.borrow_mut().remove(&emoji_id);
 			});
 			let row_index_list: Vec<usize> = {
 				let mut borrowed = app.borrow_mut();
