@@ -5418,6 +5418,7 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 		//ロード中の絵文字(画像, ID, 名前)。届いたら直接差し替える
 		pending_list: Vec<(glib::WeakRef<gtk::Picture>, i64, String)>,
 		loading: bool,
+		render_generation: u64,
 	}
 	let state = Rc::new(RefCell::new(PickerState::default()));
 	let popover = gtk::Popover::new();
@@ -5728,7 +5729,35 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 					}
 				}
 			}
-			model.splice(0, model.n_items(), &row_list);
+			//行モデルを一度に入れ替えるとGUIが固まるので、
+			//少しずつ入れる
+			let generation = {
+				let mut borrowed = state.borrow_mut();
+				borrowed.render_generation += 1;
+				borrowed.render_generation
+			};
+			let first_count = row_list.len().min(60);
+			model.splice(0, model.n_items(), &row_list[..first_count]);
+			if row_list.len() > first_count {
+				let model = model.clone();
+				let state = state.clone();
+				let mut rest: std::collections::VecDeque<
+					glib::BoxedAnyObject,
+				> = row_list.into_iter().skip(first_count).collect();
+				glib::idle_add_local(move || {
+					if state.borrow().render_generation != generation {
+						return glib::ControlFlow::Break;
+					}
+					let chunk: Vec<glib::BoxedAnyObject> =
+						rest.drain(..rest.len().min(60)).collect();
+					model.splice(model.n_items(), 0, &chunk);
+					if rest.is_empty() {
+						glib::ControlFlow::Break
+					} else {
+						glib::ControlFlow::Continue
+					}
+				});
+			}
 			if state.borrow().loading {
 				status.set_text("読み込み中…");
 			} else {
