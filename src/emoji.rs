@@ -498,6 +498,58 @@ pub fn ensure_thumbnail(id: i64, original: Option<&[u8]>) -> Option<Vec<u8>> {
 	Some(png)
 }
 
+//GIF/APNGのアニメーションフレーム
+pub struct AnimFrame {
+	pub width: u32,
+	pub height: u32,
+	pub rgba: Vec<u8>,
+	pub delay_ms: u32,
+}
+
+//原本がGIF/APNGなら全フレームをRGBAで返す(静止画はNone)
+pub fn decode_animation(data: &[u8]) -> Option<Vec<AnimFrame>> {
+	use image::AnimationDecoder;
+	let frames: Vec<image::Frame> = if data.starts_with(b"GIF8") {
+		image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data))
+			.ok()?
+			.into_frames()
+			.collect_frames()
+			.ok()?
+	} else if data.starts_with(b"\x89PNG")
+		&& data.windows(4).any(|window| window == b"acTL")
+	{
+		let decoder =
+			image::codecs::png::PngDecoder::new(std::io::Cursor::new(data))
+				.ok()?;
+		if decoder.is_apng().ok()? == false {
+			return None;
+		}
+		decoder.apng().ok()?.into_frames().collect_frames().ok()?
+	} else {
+		return None;
+	};
+	if frames.len() < 2 {
+		return None;
+	}
+	Some(
+		frames
+			.into_iter()
+			.take(200)
+			.map(|frame| {
+				let (numer, denom) = frame.delay().numer_denom_ms();
+				let delay_ms = numer.checked_div(denom).unwrap_or(100).max(20);
+				let buffer = frame.into_buffer();
+				AnimFrame {
+					width: buffer.width(),
+					height: buffer.height(),
+					rgba: buffer.into_raw(),
+					delay_ms,
+				}
+			})
+			.collect(),
+	)
+}
+
 //起動時タスク: 絵文字データを毎回取得し、画像は未キャッシュ分だけ取得する。
 //progress(段階名, 完了数, 全体数)で進捗を通知する。失敗しても起動は止めない
 pub fn startup_fetch<F>(mut progress: F)
@@ -854,6 +906,37 @@ mod tests {
 		assert!(png.windows(4).any(|w| w == b"IDAT"));
 		assert!(png.windows(4).any(|w| w == b"acTL") == false);
 		assert!(png.windows(4).any(|w| w == b"fdAT") == false);
+	}
+
+	#[test]
+	#[ignore]
+	fn live_decode_animation() {
+		//キャッシュ済み原本からGIF/APNGがアニメーションとして読めるか
+		let dir = net::cache_dir().join("emoji");
+		let mut gif_count = 0;
+		let mut apng_count = 0;
+		for entry in std::fs::read_dir(dir).unwrap() {
+			let path = entry.unwrap().path();
+			if path.extension().is_some() {
+				continue;
+			}
+			let data = std::fs::read(&path).unwrap();
+			if data.starts_with(b"GIF8") {
+				if decode_animation(&data).is_some() {
+					gif_count += 1;
+				} else {
+					println!("gif not animated: {:?}", path);
+				}
+			} else if data.windows(4).any(|window| window == b"acTL") {
+				if decode_animation(&data).is_some() {
+					apng_count += 1;
+				} else {
+					println!("apng not animated: {:?}", path);
+				}
+			}
+		}
+		println!("gif {} apng {}", gif_count, apng_count);
+		assert!(gif_count > 0 && apng_count > 0);
 	}
 
 	#[test]

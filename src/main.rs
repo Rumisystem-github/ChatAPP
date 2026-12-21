@@ -1192,6 +1192,204 @@ fn emoji_texture(id: i64) -> Option<gdk::Texture> {
 	texture
 }
 
+//GIF/APNG絵文字のアニメーション(フレームテクスチャ列)
+struct EmojiAnimation {
+	frame_list: Vec<(gdk::Texture, u32)>,
+	total_ms: u64,
+	width: i32,
+	height: i32,
+}
+
+thread_local! {
+	static EMOJI_ANIMATION_CACHE: RefCell<
+		HashMap<i64, Option<Rc<EmojiAnimation>>>,
+	> = RefCell::new(HashMap::new());
+	static EMOJI_ANIMATION_EPOCH: std::time::Instant =
+		std::time::Instant::now();
+}
+
+fn emoji_animation(id: i64) -> Option<Rc<EmojiAnimation>> {
+	if let Some(animation) =
+		EMOJI_ANIMATION_CACHE.with(|cache| cache.borrow().get(&id).cloned())
+	{
+		return animation;
+	}
+	let animation = emoji::image_cache_read(id)
+		.and_then(|data| emoji::decode_animation(&data))
+		.map(|frame_list| {
+			let mut total_ms = 0u64;
+			let mut width = EMOJI_DISPLAY_SIZE;
+			let mut height = EMOJI_DISPLAY_SIZE;
+			let texture_list: Vec<(gdk::Texture, u32)> = frame_list
+				.into_iter()
+				.map(|frame| {
+					total_ms += frame.delay_ms as u64;
+					let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+						&glib::Bytes::from(&frame.rgba),
+						gdk_pixbuf::Colorspace::Rgb,
+						true,
+						8,
+						frame.width as i32,
+						frame.height as i32,
+						frame.width as i32 * 4,
+					);
+					//表示28pxの2倍まで縮小する
+					let ratio = f64::min(
+						56.0 / frame.width as f64,
+						56.0 / frame.height as f64,
+					)
+					.min(1.0);
+					let scaled_width =
+						((frame.width as f64 * ratio) as i32).max(1);
+					let scaled_height =
+						((frame.height as f64 * ratio) as i32).max(1);
+					width = (scaled_width / 2).max(1);
+					height = (scaled_height / 2).max(1);
+					let scaled = pixbuf
+						.scale_simple(
+							scaled_width,
+							scaled_height,
+							gdk_pixbuf::InterpType::Bilinear,
+						)
+						.unwrap_or(pixbuf);
+					(gdk::Texture::for_pixbuf(&scaled), frame.delay_ms)
+				})
+				.collect();
+			Rc::new(EmojiAnimation {
+				frame_list: texture_list,
+				total_ms: total_ms.max(1),
+				width,
+				height,
+			})
+		});
+	EMOJI_ANIMATION_CACHE.with(|cache| {
+		cache.borrow_mut().insert(id, animation.clone());
+	});
+	animation
+}
+
+impl EmojiAnimation {
+	fn frame_index(&self) -> usize {
+		let elapsed = EMOJI_ANIMATION_EPOCH
+			.with(|epoch| epoch.elapsed().as_millis() as u64)
+			% self.total_ms;
+		let mut acc = 0u64;
+		for (index, (_, delay)) in self.frame_list.iter().enumerate() {
+			acc += *delay as u64;
+			if elapsed < acc {
+				return index;
+			}
+		}
+		self.frame_list.len() - 1
+	}
+	fn texture(&self) -> &gdk::Texture {
+		&self.frame_list[self.frame_index()].0
+	}
+}
+
+//本文へ入れるアニメーション絵文字のPaintable。
+//タイマーでフレームが変わったらinvalidateする
+mod emoji_paintable_imp {
+	use super::*;
+	use gtk::subclass::prelude::*;
+
+	pub struct EmojiPaintable {
+		pub(super) animation: RefCell<Option<Rc<EmojiAnimation>>>,
+		pub(super) last_frame: Cell<usize>,
+	}
+
+	impl Default for EmojiPaintable {
+		fn default() -> Self {
+			Self {
+				animation: RefCell::new(None),
+				last_frame: Cell::new(usize::MAX),
+			}
+		}
+	}
+
+	#[glib::object_subclass]
+	impl ObjectSubclass for EmojiPaintable {
+		const NAME: &'static str = "RumiEmojiPaintable";
+		type Type = super::EmojiPaintable;
+		type ParentType = glib::Object;
+		type Interfaces = (gdk::Paintable,);
+	}
+
+	impl ObjectImpl for EmojiPaintable {}
+
+	impl PaintableImpl for EmojiPaintable {
+		fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+			if let Some(animation) = self.animation.borrow().as_ref() {
+				snapshot.append_texture(
+					animation.texture(),
+					&gtk::graphene::Rect::new(
+						0.0,
+						0.0,
+						width as f32,
+						height as f32,
+					),
+				);
+			}
+		}
+		fn intrinsic_width(&self) -> i32 {
+			self.animation
+				.borrow()
+				.as_ref()
+				.map(|animation| animation.width)
+				.unwrap_or(EMOJI_DISPLAY_SIZE)
+		}
+		fn intrinsic_height(&self) -> i32 {
+			self.animation
+				.borrow()
+				.as_ref()
+				.map(|animation| animation.height)
+				.unwrap_or(EMOJI_DISPLAY_SIZE)
+		}
+	}
+}
+
+glib::wrapper! {
+	pub struct EmojiPaintable(ObjectSubclass<emoji_paintable_imp::EmojiPaintable>)
+		@implements gdk::Paintable;
+}
+
+thread_local! {
+	static EMOJI_PAINTABLE_LIST: RefCell<Vec<glib::WeakRef<EmojiPaintable>>> =
+		RefCell::new(Vec::new());
+	static EMOJI_PAINTABLE_TIMER: Cell<bool> = Cell::new(false);
+}
+
+fn make_emoji_paintable(animation: Rc<EmojiAnimation>) -> EmojiPaintable {
+	use gtk::subclass::prelude::ObjectSubclassIsExt;
+	let paintable: EmojiPaintable = glib::Object::new();
+	*paintable.imp().animation.borrow_mut() = Some(animation);
+	EMOJI_PAINTABLE_LIST.with(|list| {
+		list.borrow_mut().push(paintable.downgrade());
+	});
+	if EMOJI_PAINTABLE_TIMER.with(|timer| timer.replace(true)) == false {
+		glib::timeout_add_local(Duration::from_millis(50), move || {
+			use gtk::subclass::prelude::ObjectSubclassIsExt;
+			EMOJI_PAINTABLE_LIST.with(|list| {
+				list.borrow_mut().retain(|weak| {
+					let Some(paintable) = weak.upgrade() else {
+						return false;
+					};
+					let imp = paintable.imp();
+					if let Some(animation) = imp.animation.borrow().as_ref() {
+						let frame = animation.frame_index();
+						if imp.last_frame.replace(frame) != frame {
+							paintable.invalidate_contents();
+						}
+					}
+					true
+				});
+			});
+			glib::ControlFlow::Continue
+		});
+	}
+	paintable
+}
+
 //メッセージ本文をTextViewへ描く。:ID:は絵文字画像に置き換え、
 //まだ取得できていない分は:ID:のまま出して取得を開始する。
 //戻り値は取得が必要な絵文字ID一覧
@@ -1243,6 +1441,13 @@ fn render_message_body(
 				}
 			}
 			emoji::Segment::Emoji(id) => {
+				if let Some(animation) = emoji_animation(id) {
+					buffer.insert_paintable(
+						&mut buffer.end_iter(),
+						&make_emoji_paintable(animation),
+					);
+					continue;
+				}
 				match emoji_image_cached(id) {
 					Some(Some(pixbuf)) => {
 						buffer.insert_paintable(
@@ -5072,6 +5277,8 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 	#[derive(Default)]
 	struct PickerState {
 		section_list: Vec<(String, Vec<emoji::EmojiInfo>)>,
+		//アニメーション中の絵文字(画像, ID, 名前)。名前が変わったら外す
+		animated_list: Vec<(glib::WeakRef<gtk::Picture>, i64, String)>,
 		//bind時に画像が無かった件数。再bindタイマーの判断用
 		missing: usize,
 		loading: bool,
@@ -5194,7 +5401,17 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 								picture.set_visible(true);
 								picture.set_widget_name(&item.name);
 								picture.set_tooltip_text(Some(&item.name));
-								let texture = emoji_texture(item.id);
+								let texture = match emoji_animation(item.id) {
+									Some(animation) => {
+										state.borrow_mut().animated_list.push((
+											picture.downgrade(),
+											item.id,
+											item.name.clone(),
+										));
+										Some(animation.texture().clone())
+									}
+									None => emoji_texture(item.id),
+								};
 								if texture.is_none()
 									&& emoji_image_cached(item.id).is_none()
 								{
@@ -5394,6 +5611,37 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 				state.borrow_mut().missing = 0;
 				let count = model.n_items();
 				model.items_changed(0, count, count);
+			}
+			glib::ControlFlow::Continue
+		});
+	}
+
+	//GIF/APNG絵文字のフレーム送り
+	{
+		let state = state.clone();
+		let popover_weak = popover.downgrade();
+		glib::timeout_add_local(Duration::from_millis(50), move || {
+			let Some(popover) = popover_weak.upgrade() else {
+				return glib::ControlFlow::Break;
+			};
+			if popover.is_visible() {
+				let mut borrowed = state.borrow_mut();
+				let animated_list = std::mem::take(&mut borrowed.animated_list);
+				drop(borrowed);
+				let mut rest_list = Vec::new();
+				for (weak, id, name) in animated_list {
+					let Some(picture) = weak.upgrade() else {
+						continue;
+					};
+					if picture.widget_name().as_str() != name {
+						continue;
+					}
+					if let Some(animation) = emoji_animation(id) {
+						picture.set_paintable(Some(animation.texture()));
+					}
+					rest_list.push((weak, id, name));
+				}
+				state.borrow_mut().animated_list.extend(rest_list);
 			}
 			glib::ControlFlow::Continue
 		});
