@@ -5648,7 +5648,16 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 			gtk::EventControllerScrollFlags::VERTICAL,
 		);
 		let list_view_weak = list_view.downgrade();
+		//精密スクロールの慣性用。直近の速度(px/イベント)を覚える
+		let velocity = Rc::new(Cell::new(0.0f64));
+		let velocity_scroll = velocity.clone();
+		let adjustment_scroll = adjustment.clone();
+		let target_scroll = target.clone();
+		let ticking_scroll = ticking.clone();
 		wheel.connect_scroll(move |controller, _dx, dy| {
+			let adjustment = &adjustment_scroll;
+			let target = &target_scroll;
+			let ticking = &ticking_scroll;
 			if dy == 0.0 {
 				return glib::Propagation::Proceed;
 			}
@@ -5660,6 +5669,8 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 					(adjustment.upper() - adjustment.page_size()).max(0.0);
 				target.set((adjustment.value() + dy).clamp(0.0, max));
 				adjustment.set_value(target.get());
+				velocity_scroll
+					.set(velocity_scroll.get() * 0.5 + dy * 0.5);
 				return glib::Propagation::Stop;
 			}
 			let max = (adjustment.upper() - adjustment.page_size()).max(0.0);
@@ -5693,6 +5704,42 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 			}
 			glib::Propagation::Stop
 		});
+		//指を離したら慣性で滑らせる
+		{
+			let adjustment = adjustment.clone();
+			let target = target.clone();
+			let list_view_weak = list_view.downgrade();
+			wheel.connect_scroll_end(move |_| {
+				if velocity.get().abs() < 1.0 {
+					return;
+				}
+				let Some(list_view) = list_view_weak.upgrade() else {
+					return;
+				};
+				let adjustment = adjustment.clone();
+				let target = target.clone();
+				let velocity = velocity.clone();
+				list_view.add_tick_callback(move |_, _| {
+					let max = (adjustment.upper()
+						- adjustment.page_size())
+					.max(0.0);
+					let next = (adjustment.value() + velocity.get())
+						.clamp(0.0, max);
+					adjustment.set_value(next);
+					target.set(next);
+					velocity.set(velocity.get() * 0.94);
+					if velocity.get().abs() < 0.5
+						|| next <= 0.0
+						|| next >= max
+					{
+						velocity.set(0.0);
+						glib::ControlFlow::Break
+					} else {
+						glib::ControlFlow::Continue
+					}
+				});
+			});
+		}
 		list_view.add_controller(wheel);
 	}
 	let status = gtk::Label::new(Some("読み込み中…"));
