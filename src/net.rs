@@ -478,7 +478,7 @@ pub fn http_request(
 	http_request_typed(base_url, method, path, body, extra_header_list, "application/rsdf", 10)
 }
 
-//Acceptを指定する版(絵文字サーバーはRSDFだとシステムエラーになるためXMLで取る)
+//Acceptを指定する版(絵文字サーバー用、タイムアウト30秒)
 pub fn http_request_accept(
 	base_url: &str,
 	method: &str,

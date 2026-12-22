@@ -37,160 +37,27 @@ fn emoji_from_value(value: &Value) -> Option<EmojiInfo> {
 	})
 }
 
-//絵文字サーバーはRSDFリクエストでシステムエラー(0x5000)になるため、
-//XMLで取得してValueの形へ変換する
+//絵文字サーバーからRSDFで取得する
 fn api_get(path: &str) -> Option<Value> {
 	let response =
-		net::http_request_accept(EMOJI_BASE_URL, "GET", path, "application/xml")?;
+		net::http_request_accept(EMOJI_BASE_URL, "GET", path, "application/rsdf")?;
 	if response.status != 200 {
 		return None;
 	}
-	let text = String::from_utf8_lossy(&response.body);
-	let root = parse_xml(&text)?;
-	if root.get("STATUS").and_then(|v| v.as_str()) == Some("true") {
+	parse_api_response(&response.body)
+}
+
+//RSDF応答をデコードし、STATUSがtrueのときだけ返す
+fn parse_api_response(body: &[u8]) -> Option<Value> {
+	let root = crate::rsdf::decode(body).ok()?;
+	if root.get("STATUS").and_then(|v| v.as_bool()) == Some(true) {
 		Some(root)
 	} else {
 		None
 	}
 }
 
-fn xml_unescape(text: &str) -> String {
-	let mut out = String::with_capacity(text.len());
-	let mut rest = text;
-	while let Some(index) = rest.find('&') {
-		out.push_str(&rest[..index]);
-		let tail = &rest[index..];
-		let end = match tail.find(';') {
-			Some(end) if end <= 10 => end,
-			_ => {
-				out.push('&');
-				rest = &tail[1..];
-				continue;
-			}
-		};
-		let entity = &tail[1..end];
-		match entity {
-			"amp" => out.push('&'),
-			"lt" => out.push('<'),
-			"gt" => out.push('>'),
-			"quot" => out.push('"'),
-			"apos" => out.push('\''),
-			_ => {
-				if let Some(code) = entity
-					.strip_prefix("#x")
-					.and_then(|hex| u32::from_str_radix(hex, 16).ok())
-					.or_else(|| {
-						entity
-							.strip_prefix('#')
-							.and_then(|dec| dec.parse::<u32>().ok())
-					}) {
-					if let Some(c) = char::from_u32(code) {
-						out.push(c);
-					}
-				} else {
-					out.push_str(&tail[..=end]);
-				}
-			}
-		}
-		rest = &tail[end + 1..];
-	}
-	out.push_str(rest);
-	out
-}
-
-//単純なXMLパーサ。子要素は辞書、繰り返し要素は配列、葉は文字列にする
-fn parse_xml(text: &str) -> Option<Value> {
-	fn parse_element(chars: &[char], pos: &mut usize) -> Option<(String, Value)> {
-		//開始タグ
-		if chars.get(*pos) != Some(&'<') {
-			return None;
-		}
-		*pos += 1;
-		let name_start = *pos;
-		while *pos < chars.len() && chars[*pos] != '>' && chars[*pos] != '/' {
-			*pos += 1;
-		}
-		let name: String = chars[name_start..*pos].iter().collect();
-		let name = name
-			.split_whitespace()
-			.next()
-			.unwrap_or("")
-			.to_string();
-		if chars.get(*pos) == Some(&'/') {
-			//空要素
-			*pos += 1;
-			if chars.get(*pos) == Some(&'>') {
-				*pos += 1;
-			}
-			return Some((name, Value::String(String::new())));
-		}
-		if chars.get(*pos) != Some(&'>') {
-			return None;
-		}
-		*pos += 1;
-		let mut child_list: Vec<(String, Value)> = Vec::new();
-		let mut text_content = String::new();
-		loop {
-			if *pos >= chars.len() {
-				return None;
-			}
-			if chars[*pos] == '<' {
-				if chars.get(*pos + 1) == Some(&'/') {
-					//終了タグ
-					while *pos < chars.len() && chars[*pos] != '>' {
-						*pos += 1;
-					}
-					*pos += 1;
-					break;
-				}
-				let (child_name, child_value) = parse_element(chars, pos)?;
-				child_list.push((child_name, child_value));
-			} else {
-				let start = *pos;
-				while *pos < chars.len() && chars[*pos] != '<' {
-					*pos += 1;
-				}
-				let chunk: String = chars[start..*pos].iter().collect();
-				text_content.push_str(&xml_unescape(&chunk));
-			}
-		}
-		if child_list.is_empty() {
-			return Some((name, Value::String(text_content)));
-		}
-		//同名要素は配列へまとめる
-		let mut dict: Vec<(String, Value)> = Vec::new();
-		for (child_name, child_value) in child_list {
-			if let Some(entry) = dict.iter_mut().find(|(key, _)| *key == child_name) {
-				match &mut entry.1 {
-					Value::Array(array) => array.push(child_value),
-					other => {
-						let first = std::mem::replace(other, Value::Null);
-						*other = Value::Array(vec![first, child_value]);
-					}
-				}
-			} else {
-				dict.push((child_name, child_value));
-			}
-		}
-		Some((name, Value::Dict(dict)))
-	}
-	let chars: Vec<char> = text.chars().collect();
-	let mut pos = 0;
-	//XML宣言等を読み飛ばす
-	while pos < chars.len() && chars[pos] != '<' {
-		pos += 1;
-	}
-	if chars.get(pos + 1) == Some(&'?') {
-		while pos < chars.len() && chars[pos] != '>' {
-			pos += 1;
-		}
-		pos += 1;
-	}
-	let (_, root) = parse_element(&chars, &mut pos)?;
-	Some(root)
-}
-
-//子要素が1件だけだと配列にならないため、単体でも配列として取り出す
+//配列として取り出す(単体で来ても配列として扱う)
 fn value_array(value: Option<&Value>) -> Vec<&Value> {
 	match value {
 		Some(Value::Array(array)) => array.iter().collect(),
@@ -880,16 +747,44 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn xml_parse() {
-		let root = parse_xml(
-			"<RESULT><STATUS>true</STATUS><LIST><CATEGORY><ID>1</ID><NAME>a&amp;b</NAME></CATEGORY><CATEGORY><ID>2</ID><NAME>c</NAME></CATEGORY></LIST></RESULT>",
-		)
+	fn rsdf_response_parse() {
+		//実サーバーの応答形(STATUSは真偽値、LIST.CATEGORYは配列)
+		let body = crate::rsdf::encode(&Value::Dict(vec![
+			("STATUS".to_string(), Value::Bool(true)),
+			(
+				"LIST".to_string(),
+				Value::Dict(vec![(
+					"CATEGORY".to_string(),
+					Value::Array(vec![Value::Dict(vec![
+						("ID".to_string(), Value::I64(1)),
+						("NAME".to_string(), Value::String("a&b".to_string())),
+					])]),
+				)]),
+			),
+		]))
 		.unwrap();
-		assert_eq!(root.get("STATUS").unwrap().as_str(), Some("true"));
+		let root = parse_api_response(&body).unwrap();
 		let list = value_array(root.get("LIST").unwrap().get("CATEGORY"));
-		assert_eq!(list.len(), 2);
+		assert_eq!(list.len(), 1);
 		assert_eq!(value_i64(list[0].get("ID")), Some(1));
 		assert_eq!(list[0].get("NAME").unwrap().as_str(), Some("a&b"));
+		//STATUSがfalseならNone
+		let body = crate::rsdf::encode(&Value::Dict(vec![(
+			"STATUS".to_string(),
+			Value::Bool(false),
+		)]))
+		.unwrap();
+		assert!(parse_api_response(&body).is_none());
+	}
+
+	#[test]
+	#[ignore]
+	fn live_rsdf_fetch() {
+		//実サーバーからRSDFでカテゴリ一覧とlookupが取れるか
+		assert!(category_list().is_empty() == false);
+		let info = lookup_by_name("grinning_face").expect("lookup");
+		assert_eq!(info.id, 1);
+		assert!(lookup_by_id(1).is_some());
 	}
 
 	#[test]
