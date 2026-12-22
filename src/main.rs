@@ -5648,9 +5648,19 @@ fn build_emoji_picker(app: &SharedApp, button: &gtk::Button) -> gtk::Popover {
 			gtk::EventControllerScrollFlags::VERTICAL,
 		);
 		let list_view_weak = list_view.downgrade();
-		wheel.connect_scroll(move |_, _dx, dy| {
+		wheel.connect_scroll(move |controller, _dx, dy| {
 			if dy == 0.0 {
 				return glib::Propagation::Proceed;
+			}
+			//トラックパッド等の精密スクロールはdyがピクセル単位で
+			//来るので、そのまま比例させて即座に動かす。
+			//ホイールの刻みだけ大きく・滑らかにする
+			if controller.unit() == gdk::ScrollUnit::Surface {
+				let max =
+					(adjustment.upper() - adjustment.page_size()).max(0.0);
+				target.set((adjustment.value() + dy).clamp(0.0, max));
+				adjustment.set_value(target.get());
+				return glib::Propagation::Stop;
 			}
 			let max = (adjustment.upper() - adjustment.page_size()).max(0.0);
 			//止まっているときは現在位置から、動いているときは目標から足す
