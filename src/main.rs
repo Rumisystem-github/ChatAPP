@@ -3320,10 +3320,9 @@ fn refresh_row_files(app: &SharedApp, row_index: usize) {
 }
 
 //自分宛メンションの行にCSSクラスを付け外しする(背景はプライマリカラー)。
-//自分のメッセージは自己メンションとして扱わない
+//自分のメッセージで自分にメンションした場合も対象にする
 fn refresh_mention_highlight(row: &MessageRow, self_user_id: i64) {
-	let mentioned = row.user_id != self_user_id
-		&& mention::is_mentioned(&row.text, self_user_id);
+	let mentioned = mention::is_mentioned(&row.text, self_user_id);
 	if mentioned {
 		row.row.add_css_class("message-mentioned");
 	} else {

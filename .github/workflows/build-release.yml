@@ -197,7 +197,9 @@ jobs:
             # arm64ランナーでarm64+x86_64のFatバイナリを作る。
             # IntelランナーはHomebrewボトルが無く依存が全部
             # ソースビルドになり24分以上かかったため使わない
-            os: macos-latest
+            # macos-latestはランナーが割り当たらず15分でcancelledになることが
+            # 続いたためmacos-15に固定する(2026-12-29)
+            os: macos-15
           - name: windows-x86_64
             os: windows-latest
     steps:
