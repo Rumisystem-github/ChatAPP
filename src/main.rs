@@ -3319,6 +3319,18 @@ fn refresh_row_files(app: &SharedApp, row_index: usize) {
 	}
 }
 
+//自分宛メンションの行にCSSクラスを付け外しする(背景はプライマリカラー)。
+//自分のメッセージは自己メンションとして扱わない
+fn refresh_mention_highlight(row: &MessageRow, self_user_id: i64) {
+	let mentioned = row.user_id != self_user_id
+		&& mention::is_mentioned(&row.text, self_user_id);
+	if mentioned {
+		row.row.add_css_class("message-mentioned");
+	} else {
+		row.row.remove_css_class("message-mentioned");
+	}
+}
+
 fn make_message_row(
 	app: &SharedApp,
 	message_id: i64,
@@ -3488,7 +3500,7 @@ fn make_message_row(
 		glib::Propagation::Proceed
 	});
 	row.add_controller(press_controller);
-	MessageRow {
+	let message_row = MessageRow {
 		message_id,
 		user_id,
 		text: text.to_string(),
@@ -3504,7 +3516,9 @@ fn make_message_row(
 		icon,
 		dummy_token,
 		edit_pending: false,
-	}
+	};
+	refresh_mention_highlight(&message_row, app.borrow().self_user_id);
+	message_row
 }
 
 fn scroll_to_bottom(app: &SharedApp) {
@@ -4886,6 +4900,7 @@ fn start_edit_patch(
 	//対象行を薄い色のダミー表示にする
 	{
 		let mut borrowed = app.borrow_mut();
+		let self_user_id = borrowed.self_user_id;
 		if let Some(row) = borrowed
 			.rows
 			.iter_mut()
@@ -4894,6 +4909,7 @@ fn start_edit_patch(
 			row.edit_pending = true;
 			row.text = edited_text.clone();
 			let _ = render_message_body(&row.body, &row.body_link_list, &edited_text);
+			refresh_mention_highlight(row, self_user_id);
 			row.row.set_opacity(0.45);
 		}
 		let row_index = borrowed
@@ -5208,6 +5224,7 @@ fn commit_editing(app: &SharedApp) {
 			}
 			if arrived_id == 0 {
 				//ダミー表示を編集後の本文にする
+				let self_user_id = borrowed.self_user_id;
 				if let Some(row) = borrowed
 					.rows
 					.iter_mut()
@@ -5215,6 +5232,7 @@ fn commit_editing(app: &SharedApp) {
 				{
 					row.text = edited_text.clone();
 					let _ = render_message_body(&row.body, &row.body_link_list, &edited_text);
+					refresh_mention_highlight(row, self_user_id);
 					let head = "送信中・編集保留…".to_string();
 					set_selectable_label_text(&row.head, &head);
 				}
@@ -5342,11 +5360,13 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 						.db
 						.cache_message_update_text(message_id, &new_text);
 					let mut borrowed = app.borrow_mut();
+					let self_user_id = borrowed.self_user_id;
 					let mut found = false;
 					for row in borrowed.rows.iter_mut() {
 						if row.dummy_token == 0 && row.message_id == message_id {
 							row.text = new_text.clone();
 							let _ = render_message_body(&row.body, &row.body_link_list, &new_text);
+							refresh_mention_highlight(row, self_user_id);
 							row.edit_pending = false;
 							row.row.set_opacity(1.0);
 							found = true;
@@ -7008,10 +7028,12 @@ fn handle_job(app: &SharedApp, job: Job) {
 				//元の本文・表示へ戻す
 				{
 					let mut borrowed = app.borrow_mut();
+					let self_user_id = borrowed.self_user_id;
 					for row in borrowed.rows.iter_mut() {
 						if row.dummy_token == 0 && row.message_id == message_id {
 							row.text = original_text.clone();
 							let _ = render_message_body(&row.body, &row.body_link_list, &original_text);
+							refresh_mention_highlight(row, self_user_id);
 							row.edit_pending = false;
 							row.row.set_opacity(1.0);
 						}
@@ -8857,10 +8879,12 @@ fn build_ui_and_run(
 ) {
 	//テーマに依らないアプリ固有の骨格CSS。テーマ(AuroraGlass・外部テーマ)は
 	//APPLICATION優先度で当てるので、その一段下に置いて色や形はテーマに譲る。
-	//これが無いとシステムテーマ時に添付タイルや選択中カードの枠まで消える
+	//これが無いとシステムテーマ時に添付タイルや選択中カードの枠まで消える。
+	//メンション背景色mention_bgはここが既定値で、テーマ側の@define-colorで差し替えられる
 	let css = gtk::CssProvider::new();
 	css.load_from_data(
 		"\
+		@define-color mention_bg rgba(254, 214, 227, 0.45);\n\
 		.plate { background-color: @theme_base_color; border: 1px solid alpha(currentColor, 0.18); border-radius: 5px; }\n\
 		#group-icon, #group-icon-selected { padding: 0; border-radius: 999px; font-weight: bold; }\n\
 		#group-icon { border: 2px solid transparent; }\n\
@@ -8869,6 +8893,7 @@ fn build_ui_and_run(
 		#left-header { border-bottom: 1px solid alpha(currentColor, 0.18); }\n\
 		#left-list row:selected label { font-weight: bold; }\n\
 		#message-row-editing { background: alpha(currentColor, 0.12); border-radius: 5px; }\n\
+		.message-mentioned { background-color: @mention_bg; color: #222; border-radius: 5px; }\n\
 		#entry-scroll { border: 1px solid alpha(currentColor, 0.35); border-radius: 6px; }\n\
 		#entry-placeholder { opacity: 0.55; }\n\
 		#pending-file-tile, #pending-file-tile-image { border: 1px solid alpha(currentColor, 0.35); border-radius: 8px; padding: 4px; }\n\
