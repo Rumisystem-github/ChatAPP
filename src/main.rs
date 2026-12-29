@@ -6,6 +6,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod db;
 mod emoji;
+mod mention;
 mod plate;
 mod net;
 mod rsdf;
@@ -277,7 +278,7 @@ enum Job {
 	Join(ApiResult),
 	JoinRequestList(i64, ApiResult),
 	JoinDecision(ApiResult),
-	Profile(i64, Option<String>, Option<Vec<u8>>),
+	Profile(i64, Option<String>, Option<String>, Option<Vec<u8>>),
 	EmojiImage(i64, Option<Vec<u8>>),
 	EmojiAnimation(i64, Option<Vec<emoji::AnimFrame>>),
 }
@@ -413,6 +414,7 @@ struct QueuedEdit {
 
 struct Profile {
 	name: Option<String>,
+	uid: Option<String>,
 	icon: Option<gdk_pixbuf::Pixbuf>,
 	fetching: bool,
 }
@@ -1516,6 +1518,9 @@ fn render_message_body(
 	link_list: &MessageLinkList,
 	text: &str,
 ) -> Vec<i64> {
+	//<@内部ID>は対応が分かる分だけ@UID表示に戻す
+	let display_text = mention::display_text(text);
+	let text = display_text.as_str();
 	let buffer = body.buffer();
 	buffer.set_text("");
 	//リンク用タグ(無ければ作る)
@@ -1798,6 +1803,7 @@ impl App {
 	fn ensure_profile(&mut self, user_id: i64) {
 		let entry = self.profile_map.entry(user_id).or_insert(Profile {
 			name: None,
+			uid: None,
 			icon: None,
 			fetching: false,
 		});
@@ -1809,6 +1815,7 @@ impl App {
 		let sender = self.job_sender.clone();
 		std::thread::spawn(move || {
 			let mut name = None;
+			let mut uid = None;
 			let mut icon_url = None;
 			if let Ok(root) = net::unsigned_api(
 				&config.account_url,
@@ -1818,6 +1825,7 @@ impl App {
 			) {
 				if let Some(id_dict) = root.get("ID") {
 					name = value_text(id_dict.get("NAME"));
+					uid = value_text(id_dict.get("UID"));
 					icon_url = value_text(id_dict.get("ICON_URL"));
 				}
 			}
@@ -1832,7 +1840,7 @@ impl App {
 				}
 			}
 			let icon_data = icon_url.and_then(|url| net::http_get_url(&url));
-			let _ = sender.send(Job::Profile(user_id, name, icon_data));
+			let _ = sender.send(Job::Profile(user_id, name, uid, icon_data));
 		});
 	}
 
@@ -3668,6 +3676,10 @@ fn insert_message_value(app: &SharedApp, message: &Value) -> bool {
 		}
 	}
 	app.borrow_mut().ensure_profile(user_id);
+	//メンション先のUID表示のため、プロフィール取得を始める
+	for mentioned_id in mention::mention_id_list(&text) {
+		app.borrow_mut().ensure_profile(mentioned_id);
+	}
 	//保留中の編集通知があれば当てる
 	let text = match app.borrow_mut().pending_update.remove(&message_id) {
 		Some(new_text) => new_text,
@@ -4727,6 +4739,72 @@ fn choose_attach_files(app: &SharedApp) {
 	});
 }
 
+//---------- メンション置換 ----------
+//手元で分かっているUID→内部ID対応(プロフィール取得済み分)
+fn known_uid_id_map(app: &App) -> HashMap<String, i64> {
+	let mut map: HashMap<String, i64> = HashMap::new();
+	for (user_id, profile) in app.profile_map.iter() {
+		if let Some(uid) = &profile.uid {
+			map.insert(uid.clone(), *user_id);
+		}
+	}
+	map
+}
+
+//メンション対象としてよいユーザー内部ID一覧(部屋参加者+自分)。
+//DMは相手+自分、グループ部屋は参加者一覧+自分。
+//参加者一覧がまだ取れていない場合は空を返し、呼び出し側で制限なしとして扱う
+fn mention_allowed_id_list(app: &App, room_id: i64) -> Vec<i64> {
+	let mut id_list: Vec<i64> = Vec::new();
+	for dm in &app.dm_list_data {
+		if dm.room_id == room_id {
+			id_list.push(dm.user_id);
+			id_list.push(app.self_user_id);
+			return id_list;
+		}
+	}
+	for user in &app.group_user_list_data {
+		id_list.push(user.user_id);
+	}
+	if id_list.is_empty() == false {
+		id_list.push(app.self_user_id);
+	}
+	id_list
+}
+
+//送信時に@UIDを<@内部ID>へ置換する。対応は手元のプロフィール分を優先し、
+//無い分はアカウント側のlookupで引く。存在しないUIDはそのまま残す。
+//参加者一覧が分かっている場合は、その範囲のユーザーだけ置換する
+fn convert_mention_for_send(
+	config: &Config,
+	text: &str,
+	known_map: &HashMap<String, i64>,
+	allowed_id_list: &[i64],
+) -> String {
+	let candidate_list = mention::candidate_uid_list(text);
+	if candidate_list.is_empty() {
+		return text.to_string();
+	}
+	let mut map: HashMap<String, i64> = HashMap::new();
+	for uid in candidate_list {
+		let mut user_id = known_map.get(&uid).copied();
+		if user_id.is_none() {
+			let lookup_path = format!("/api/lookup/user?uid={}", net::uri_escape(&uid));
+			if let Ok(root) = net::unsigned_api(&config.account_url, "GET", &lookup_path, None) {
+				user_id = root
+					.get("ID")
+					.and_then(|id_dict| value_i64(id_dict.get("ID")));
+			}
+		}
+		if let Some(user_id) = user_id {
+			if allowed_id_list.is_empty() || allowed_id_list.contains(&user_id) {
+				map.insert(uid, user_id);
+			}
+		}
+	}
+	mention::replace_for_send(text, &map)
+}
+
 //---------- 送信・編集・削除 ----------
 fn on_send(app: &SharedApp) {
 	if app.borrow().editing_active {
@@ -4761,8 +4839,11 @@ fn on_send(app: &SharedApp) {
 		.collect();
 	let token = add_dummy_message(app, room_id, &text, &file_name_list);
 	let progress_sender = app.borrow().job_sender.clone();
+	let known_map = known_uid_id_map(&app.borrow());
+	let allowed_id_list = mention_allowed_id_list(&app.borrow(), room_id);
 	spawn_job(app, move |config, auth| {
-		//送信時に:名前:をlookupして:ID:へ置換する(無い名前はそのまま)
+		//送信時に@UIDを<@内部ID>へ、:名前:を:ID:へ置換する(無いものはそのまま)
+		let text = convert_mention_for_send(config, &text, &known_map, &allowed_id_list);
 		let text = emoji::convert_for_send(&text);
 		let result = if file_list.is_empty() {
 			chat_api(
@@ -4824,8 +4905,11 @@ fn start_edit_patch(
 			set_selectable_label_text(&borrowed.rows[index].head, &head);
 		}
 	}
+	let known_map = known_uid_id_map(&app.borrow());
+	let allowed_id_list = mention_allowed_id_list(&app.borrow(), room_id);
 	spawn_job(app, move |config, auth| {
-		let send_text = emoji::convert_for_send(&edited_text);
+		let send_text = convert_mention_for_send(config, &edited_text, &known_map, &allowed_id_list);
+		let send_text = emoji::convert_for_send(&send_text);
 		Job::Edit(
 			room_id,
 			message_id,
@@ -4891,7 +4975,9 @@ fn enter_editing(app: &mut App, row_index: usize) {
 	app.editing_dummy_token = row.dummy_token;
 	app.editing_message_id = row.message_id;
 	app.editing_original_text = row.text.clone();
-	set_entry_text(&app.entry, &row.text);
+	//<@内部ID>は@UID表示で編集欄へ入れる(送信時に置換し直す)
+	let entry_text_value = mention::display_text(&row.text);
+	set_entry_text(&app.entry, &entry_text_value);
 	app.send_button.set_label("決定");
 	clear_editing_highlight(app);
 	app.rows[row_index].row.set_widget_name("message-row-editing");
@@ -5089,7 +5175,7 @@ fn commit_editing(app: &SharedApp) {
 	if text_is_blank(&edited_text) {
 		return;
 	}
-	if edited_text == original_text {
+	if edited_text == original_text || edited_text == mention::display_text(&original_text) {
 		let mut borrowed = app.borrow_mut();
 		let draft = borrowed.editing_saved_draft.clone();
 		cancel_editing(&mut borrowed);
@@ -6998,7 +7084,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 			Ok(_) => refresh_group_list(app),
 			Err(detail) => show_error(&app.borrow(), &detail),
 		},
-		Job::Profile(user_id, name, icon_data) => {
+		Job::Profile(user_id, name, uid, icon_data) => {
 			{
 				let mut borrowed = app.borrow_mut();
 				let icon = icon_data.and_then(|data| {
@@ -7011,6 +7097,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 				});
 				let entry = borrowed.profile_map.entry(user_id).or_insert(Profile {
 					name: None,
+					uid: None,
 					icon: None,
 					fetching: false,
 				});
@@ -7018,8 +7105,30 @@ fn handle_job(app: &SharedApp, job: Job) {
 				if name.is_some() {
 					entry.name = name;
 				}
+				if uid.is_some() {
+					entry.uid = uid;
+				}
 				if icon.is_some() {
 					entry.icon = icon;
+				}
+			}
+			//UIDが分かったらメンション表示(<@内部ID>→@UID)へ反映する
+			if let Some(uid) = app
+				.borrow()
+				.profile_map
+				.get(&user_id)
+				.and_then(|profile| profile.uid.clone())
+			{
+				mention::register_display_uid(user_id, &uid);
+				let needle = format!("<@{}>", user_id);
+				let mut index_list: Vec<usize> = Vec::new();
+				for (index, row) in app.borrow().rows.iter().enumerate() {
+					if row.text.contains(&needle) {
+						index_list.push(index);
+					}
+				}
+				for index in index_list {
+					refresh_message_body(app, index);
 				}
 			}
 			app.borrow_mut().refresh_profile_display(user_id);
