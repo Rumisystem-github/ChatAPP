@@ -10,6 +10,9 @@ GTKのCSSにはbackdrop-filterが無いため、ぼかしは再現できない�
 @define-color secondary_hover #AFE4E1;
 @define-color link #0F766E;
 @define-color plate_border rgba(131, 131, 131, 0.35);
+/*自分宛メンションの背景色。テーマごとにこの定義を差し替えれば変えられる。
+AuroraGlassではすりガラスに少し色が付いた程度の薄い半透明*/
+@define-color mention_bg rgba(254, 214, 227, 0.35);
 
 window {
 	background-image:
@@ -104,9 +107,12 @@ button:disabled { opacity: 0.45; }
 }
 
 #entry-placeholder { color: #888; }
-/*自分宛メンションの行はプライマリカラー背景。薄い色なので文字は通常色のまま*/
+/*自分宛メンションの行は色付きすりガラス風の背景。文字は通常色のまま*/
 #msg-list row.message-mentioned {
-	background-color: @primary;
+	background-color: @mention_bg;
+	background-image: linear-gradient(135deg,
+		rgba(255, 255, 255, 0.45), rgba(255, 238, 243, 0.25));
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
 	color: #222;
 	border-radius: 5px;
 }

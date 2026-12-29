@@ -8879,10 +8879,12 @@ fn build_ui_and_run(
 ) {
 	//テーマに依らないアプリ固有の骨格CSS。テーマ(AuroraGlass・外部テーマ)は
 	//APPLICATION優先度で当てるので、その一段下に置いて色や形はテーマに譲る。
-	//これが無いとシステムテーマ時に添付タイルや選択中カードの枠まで消える
+	//これが無いとシステムテーマ時に添付タイルや選択中カードの枠まで消える。
+	//メンション背景色mention_bgはここが既定値で、テーマ側の@define-colorで差し替えられる
 	let css = gtk::CssProvider::new();
 	css.load_from_data(
 		"\
+		@define-color mention_bg rgba(254, 214, 227, 0.45);\n\
 		.plate { background-color: @theme_base_color; border: 1px solid alpha(currentColor, 0.18); border-radius: 5px; }\n\
 		#group-icon, #group-icon-selected { padding: 0; border-radius: 999px; font-weight: bold; }\n\
 		#group-icon { border: 2px solid transparent; }\n\
@@ -8891,7 +8893,7 @@ fn build_ui_and_run(
 		#left-header { border-bottom: 1px solid alpha(currentColor, 0.18); }\n\
 		#left-list row:selected label { font-weight: bold; }\n\
 		#message-row-editing { background: alpha(currentColor, 0.12); border-radius: 5px; }\n\
-		.message-mentioned { background-color: #FED6E3; color: #222; border-radius: 5px; }\n\
+		.message-mentioned { background-color: @mention_bg; color: #222; border-radius: 5px; }\n\
 		#entry-scroll { border: 1px solid alpha(currentColor, 0.35); border-radius: 6px; }\n\
 		#entry-placeholder { opacity: 0.55; }\n\
 		#pending-file-tile, #pending-file-tile-image { border: 1px solid alpha(currentColor, 0.35); border-radius: 8px; padding: 4px; }\n\
