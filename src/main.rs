@@ -258,9 +258,10 @@ enum FileImageData {
 }
 
 enum Job {
-	DmList(ApiResult),
-	GroupList(ApiResult),
-	RoomList(i64, ApiResult),
+	DmList(ApiResult, Vec<AckEntry>),
+	GroupList(ApiResult, Vec<(i64, Vec<AckEntry>)>),
+	RoomList(i64, ApiResult, Vec<AckEntry>),
+	AckUpdate(i64, ApiResult),
 	GroupUserList(i64, u64, ApiResult),
 	History(u64, i64, bool, ApiResult),
 	MessageDetail(i64, ApiResult),
@@ -299,6 +300,46 @@ struct GroupEntry {
 struct RoomEntry {
 	id: i64,
 	name: String,
+}
+
+//ChatBE既読APIのACK1件分
+#[derive(Clone)]
+struct AckEntry {
+	room_id: i64,
+	unread_count: i64,
+	mention_unread_count: i64,
+}
+
+fn parse_ack_entry(item: &Value) -> Option<AckEntry> {
+	let room_id = value_i64(item.get("ROOM_ID"))?;
+	Some(AckEntry {
+		room_id,
+		unread_count: value_i64(item.get("UNREAD_COUNT")).unwrap_or(0),
+		mention_unread_count: value_i64(item.get("MENTION_UNREAD_COUNT")).unwrap_or(0),
+	})
+}
+
+fn parse_ack_list(root: &Value) -> Vec<AckEntry> {
+	let mut list = Vec::new();
+	if let Some(array) = root.get("LIST").and_then(|v| v.as_array()) {
+		for item in array {
+			if let Some(entry) = parse_ack_entry(item) {
+				list.push(entry);
+			}
+		}
+	}
+	list
+}
+
+//未読の緑丸。既読の部屋でも幅を保つため、場所だけ取る形で常に出す
+fn make_unread_dot(is_unread: bool) -> gtk::Label {
+	let dot = gtk::Label::new(None);
+	dot.set_markup("<span foreground=\"#2EAD33\" size=\"8000\">●</span>");
+	dot.set_valign(gtk::Align::Center);
+	if is_unread == false {
+		dot.set_opacity(0.0);
+	}
+	dot
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -443,6 +484,12 @@ struct App {
 	self_user_id: i64,
 	self_display_name: String,
 	unread: HashMap<i64, i32>,
+	//グループID→未読部屋IDの集合。グループアイコン右下の緑丸用
+	group_unread_room_map: HashMap<i64, HashSet<i64>>,
+	//部屋ID→グループID。ストリーミング新着をグループ未読へ反映するため
+	room_group_map: HashMap<i64, i64>,
+	//既読更新POSTの間引き(部屋ID, 最後に送った時刻)
+	ack_last_sent: Option<(i64, std::time::Instant)>,
 	deleted_id_set: Vec<i64>,
 	pending_event_list: Vec<Value>,
 	pending_update: HashMap<i64, String>,
@@ -3796,27 +3843,144 @@ fn chat_api(
 	net::signed_api(auth, &config.chat_url, method, path, body)
 }
 
+//グループ内全部屋のACKを取る。失敗したら空(緑丸が出ないだけに留める)
+fn fetch_group_ack_list(config: &Config, auth: &Auth, group_id: i64) -> Vec<AckEntry> {
+	match chat_api(
+		config,
+		auth,
+		"GET",
+		&format!("/api/group/{}/ack", group_id),
+		None,
+	) {
+		Ok(root) => parse_ack_list(&root),
+		Err(_) => Vec::new(),
+	}
+}
+
+//部屋1件のACKを取る。DM用。失敗したらNone
+fn fetch_room_ack(config: &Config, auth: &Auth, room_id: i64) -> Option<AckEntry> {
+	match chat_api(
+		config,
+		auth,
+		"GET",
+		&format!("/api/room/{}/ack", room_id),
+		None,
+	) {
+		Ok(root) => root.get("ACK").and_then(parse_ack_entry),
+		Err(_) => None,
+	}
+}
+
 fn refresh_dm_list(app: &SharedApp) {
 	spawn_job(app, |config, auth| {
-		Job::DmList(chat_api(config, auth, "GET", "/api/dm", None))
+		let result = chat_api(config, auth, "GET", "/api/dm", None);
+		let mut ack_list = Vec::new();
+		if let Ok(root) = &result {
+			if let Some(array) = root.get("DM").and_then(|v| v.as_array()) {
+				for item in array {
+					if let Some(room_id) = value_i64(item.get("ROOM_ID")) {
+						if let Some(entry) = fetch_room_ack(config, auth, room_id) {
+							ack_list.push(entry);
+						}
+					}
+				}
+			}
+		}
+		Job::DmList(result, ack_list)
 	});
 }
 
 fn refresh_group_list(app: &SharedApp) {
 	spawn_job(app, |config, auth| {
-		Job::GroupList(chat_api(config, auth, "GET", "/api/group", None))
+		let result = chat_api(config, auth, "GET", "/api/group", None);
+		let mut ack_map_list = Vec::new();
+		if let Ok(root) = &result {
+			if let Some(array) = root.get("GROUP_JOIN").and_then(|v| v.as_array()) {
+				for item in array {
+					if let Some(group_id) = item
+						.get("GROUP")
+						.and_then(|group| value_i64(group.get("ID")))
+					{
+						let ack_list = fetch_group_ack_list(config, auth, group_id);
+						ack_map_list.push((group_id, ack_list));
+					}
+				}
+			}
+		}
+		Job::GroupList(result, ack_map_list)
 	});
 }
 
 fn refresh_room_list(app: &SharedApp, group_id: i64) {
 	spawn_job(app, move |config, auth| {
-		Job::RoomList(
-			group_id,
+		let result = chat_api(
+			config,
+			auth,
+			"GET",
+			&format!("/api/group/{}/room", group_id),
+			None,
+		);
+		let ack_list = fetch_group_ack_list(config, auth, group_id);
+		Job::RoomList(group_id, result, ack_list)
+	});
+}
+
+//ACK一覧を未読状態へ反映する。group_idが有ればグループ未読集合も作り直す
+fn apply_ack_list(app_state: &mut App, group_id: Option<i64>, ack_list: &[AckEntry]) {
+	if let Some(group_id) = group_id {
+		let mut unread_room_set = HashSet::new();
+		for entry in ack_list {
+			app_state.room_group_map.insert(entry.room_id, group_id);
+			if entry.unread_count > 0 || entry.mention_unread_count > 0 {
+				unread_room_set.insert(entry.room_id);
+			}
+		}
+		app_state
+			.group_unread_room_map
+			.insert(group_id, unread_room_set);
+	}
+	for entry in ack_list {
+		//開いている部屋は既読扱いのままにする
+		if app_state.current_room_id == Some(entry.room_id) {
+			continue;
+		}
+		if entry.unread_count > 0 {
+			app_state
+				.unread
+				.insert(entry.room_id, entry.unread_count as i32);
+		} else {
+			app_state.unread.remove(&entry.room_id);
+		}
+	}
+}
+
+//部屋を全部既読にする。連投を避けるため同じ部屋は2秒間引く
+fn post_room_ack(app: &SharedApp, room_id: i64) {
+	{
+		let mut borrowed = app.borrow_mut();
+		if let Some((last_room_id, last_at)) = borrowed.ack_last_sent {
+			if last_room_id == room_id
+				&& last_at.elapsed() < std::time::Duration::from_secs(2)
+			{
+				return;
+			}
+		}
+		borrowed.ack_last_sent = Some((room_id, std::time::Instant::now()));
+		borrowed.unread.remove(&room_id);
+		if let Some(group_id) = borrowed.room_group_map.get(&room_id).copied() {
+			if let Some(set) = borrowed.group_unread_room_map.get_mut(&group_id) {
+				set.remove(&room_id);
+			}
+		}
+	}
+	spawn_job(app, move |config, auth| {
+		Job::AckUpdate(
+			room_id,
 			chat_api(
 				config,
 				auth,
-				"GET",
-				&format!("/api/group/{}/room", group_id),
+				"POST",
+				&format!("/api/room/{}/ack", room_id),
 				None,
 			),
 		)
@@ -3975,6 +4139,13 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 		}
 	}
 	load_history(app, true);
+	//部屋を開いたら全部既読にして緑丸を消す
+	post_room_ack(app, room_id);
+	{
+		let borrowed = app.borrow();
+		borrowed.rebuild_left_list();
+		borrowed.rebuild_group_bar(app);
+	}
 }
 
 fn format_size(size: u64) -> String {
@@ -5045,10 +5216,34 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 		"NEW_MESSAGE" => {
 			if is_current_room {
 				fetch_message_detail(app, message_id);
+				if app.borrow().stick_to_bottom.get() {
+					//一番下を見ている間は届いた分も既読にする
+					if let Some(room_id) = room_id {
+						post_room_ack(app, room_id);
+					}
+				} else if let Some(room_id) = room_id {
+					//遡って読んでいる間の新着は未読として緑丸を付ける。
+					//一番下へ戻った時点で既読更新する
+					let mut borrowed = app.borrow_mut();
+					*borrowed.unread.entry(room_id).or_insert(0) += 1;
+					borrowed.rebuild_left_list();
+				}
 			} else if let Some(room_id) = room_id {
-				let mut borrowed = app.borrow_mut();
-				*borrowed.unread.entry(room_id).or_insert(0) += 1;
-				borrowed.rebuild_left_list();
+				{
+					let mut borrowed = app.borrow_mut();
+					*borrowed.unread.entry(room_id).or_insert(0) += 1;
+					if let Some(group_id) =
+						borrowed.room_group_map.get(&room_id).copied()
+					{
+						borrowed
+							.group_unread_room_map
+							.entry(group_id)
+							.or_insert_with(HashSet::new)
+							.insert(room_id);
+					}
+					borrowed.rebuild_left_list();
+				}
+				app.borrow().rebuild_group_bar(app);
 			}
 		}
 		"UPDATE_MESSAGE" => {
@@ -5165,6 +5360,7 @@ impl App {
 				let label = gtk::Label::new(Some(&label_text));
 				label.set_ellipsize(pango::EllipsizeMode::End);
 				label.set_halign(gtk::Align::Start);
+				pack_start(&hbox, &make_unread_dot(unread > 0), false, false, 0);
 				pack_start(&hbox, &icon, false, false, 0);
 				pack_start(&hbox, &label, true, true, 0);
 				hbox.set_margin_start(8);
@@ -5197,13 +5393,24 @@ impl App {
 					room.name.clone()
 				};
 				let row = gtk::ListBoxRow::new();
+				let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 				let label = gtk::Label::new(Some(&label_text));
 				label.set_ellipsize(pango::EllipsizeMode::End);
 				label.set_halign(gtk::Align::Start);
-				label.set_margin_start(8);
-				label.set_margin_top(4);
-				label.set_margin_bottom(4);
-				row.set_child(Some(&label));
+				hbox.set_margin_start(8);
+				hbox.set_margin_end(8);
+				hbox.set_margin_top(4);
+				hbox.set_margin_bottom(4);
+				//未読数0でもメンション未読が有れば緑丸を出す
+				let is_unread = unread > 0
+					|| self
+						.group_unread_room_map
+						.get(&self.current_group_id)
+						.map(|set| set.contains(&room.id))
+						.unwrap_or(false);
+				pack_start(&hbox, &make_unread_dot(is_unread), false, false, 0);
+				pack_start(&hbox, &label, true, true, 0);
+				row.set_child(Some(&hbox));
 				unsafe {
 					row.set_data("room-id", room.id);
 					row.set_data("title", room.name.clone());
@@ -5319,7 +5526,23 @@ impl App {
 				let app_group = app_group.clone();
 				glib::idle_add_local_once(move || select_group(&app_group, group_id));
 			});
-			pack_start(&self.group_bar, &button, false, false, 0);
+			//未読のグループはアイコン右下に緑丸を付ける
+			let overlay = gtk::Overlay::new();
+			overlay.set_child(Some(&button));
+			let is_unread = self
+				.group_unread_room_map
+				.get(&group.id)
+				.map(|set| set.is_empty() == false)
+				.unwrap_or(false);
+			if is_unread {
+				let dot = make_unread_dot(true);
+				dot.set_halign(gtk::Align::End);
+				dot.set_valign(gtk::Align::End);
+				dot.set_margin_end(2);
+				dot.set_margin_bottom(2);
+				overlay.add_overlay(&dot);
+			}
+			pack_start(&self.group_bar, &overlay, false, false, 0);
 		}
 		let plus_button = gtk::Button::with_label("+");
 		plus_button.set_widget_name("group-icon");
@@ -6156,7 +6379,7 @@ fn show_left_header_menu(app: &SharedApp, button: &gtk::Button) {
 //---------- ジョブ結果処理 ----------
 fn handle_job(app: &SharedApp, job: Job) {
 	match job {
-		Job::DmList(result) => match result {
+		Job::DmList(result, ack_list) => match result {
 			Ok(root) => {
 				let mut borrowed = app.borrow_mut();
 				borrowed.dm_list_data.clear();
@@ -6171,6 +6394,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 						}
 					}
 				}
+				apply_ack_list(&mut borrowed, None, &ack_list);
 				borrowed.rebuild_left_list();
 				//ホームで最後に開いていたDMを開く
 				let restore = if borrowed.current_is_home
@@ -6193,7 +6417,7 @@ fn handle_job(app: &SharedApp, job: Job) {
 			}
 			Err(detail) => show_error(&app.borrow(), &detail),
 		},
-		Job::GroupList(result) => match result {
+		Job::GroupList(result, ack_map_list) => match result {
 			Ok(root) => {
 				let mut borrowed = app.borrow_mut();
 				borrowed.group_list_data.clear();
@@ -6214,12 +6438,15 @@ fn handle_job(app: &SharedApp, job: Job) {
 						}
 					}
 				}
+				for (group_id, ack_list) in &ack_map_list {
+					apply_ack_list(&mut borrowed, Some(*group_id), ack_list);
+				}
 				borrowed.rebuild_group_bar(app);
 				borrowed.rebuild_left_list();
 			}
 			Err(detail) => show_error(&app.borrow(), &detail),
 		},
-		Job::RoomList(group_id, result) => match result {
+		Job::RoomList(group_id, result, ack_list) => match result {
 			Ok(root) => {
 				let mut borrowed = app.borrow_mut();
 				if borrowed.current_is_home || borrowed.current_group_id != group_id {
@@ -6236,7 +6463,9 @@ fn handle_job(app: &SharedApp, job: Job) {
 						}
 					}
 				}
+				apply_ack_list(&mut borrowed, Some(group_id), &ack_list);
 				borrowed.rebuild_left_list();
+				borrowed.rebuild_group_bar(app);
 				//このグループで最後に開いていた部屋を開く
 				let restore = if borrowed.current_room_id.is_none() {
 					borrowed
@@ -6258,6 +6487,25 @@ fn handle_job(app: &SharedApp, job: Job) {
 				}
 			}
 			Err(detail) => show_error(&app.borrow(), &detail),
+		},
+		Job::AckUpdate(room_id, result) => match result {
+			Ok(_) => {
+				let mut borrowed = app.borrow_mut();
+				borrowed.unread.remove(&room_id);
+				if let Some(group_id) = borrowed.room_group_map.get(&room_id).copied() {
+					if let Some(set) = borrowed.group_unread_room_map.get_mut(&group_id) {
+						set.remove(&room_id);
+					}
+				}
+				borrowed.rebuild_left_list();
+				borrowed.rebuild_group_bar(app);
+			}
+			//既読更新の失敗は致命的でないので、ダイアログは出さずログだけ残す
+			Err(detail) => {
+				app.borrow()
+					.db
+					.log("warn", &format!("既読更新に失敗: {}", detail));
+			}
 		},
 		Job::GroupUserList(group_id, serial, result) => {
 			let is_current = {
@@ -8850,6 +9098,9 @@ fn build_ui_and_run(
 		self_user_id,
 		self_display_name,
 		unread: HashMap::new(),
+		group_unread_room_map: HashMap::new(),
+		room_group_map: HashMap::new(),
+		ack_last_sent: None,
 		deleted_id_set: Vec::new(),
 		pending_event_list: Vec::new(),
 		pending_update: HashMap::new(),
@@ -9064,6 +9315,27 @@ fn build_ui_and_run(
 				});
 			}
 			button.set_visible(near_bottom == false);
+			//一番下へ戻ったら、遡り中に溜まった未読を既読にする
+			if near_bottom {
+				let ack_room_id = match app_scroll.try_borrow() {
+					Ok(borrowed) => match borrowed.current_room_id {
+						Some(room_id)
+							if borrowed.unread.get(&room_id).copied().unwrap_or(0) > 0 =>
+						{
+							Some(room_id)
+						}
+						_ => None,
+					},
+					Err(_) => None,
+				};
+				if let Some(room_id) = ack_room_id {
+					let app_ack = app_scroll.clone();
+					glib::idle_add_local_once(move || {
+						post_room_ack(&app_ack, room_id);
+						app_ack.borrow().rebuild_left_list();
+					});
+				}
+			}
 			//どこまで遡っているかを記録する(500ms間引き)。
 			//一番下へ戻ったら記録を消す。復元途中は記録しない
 			{
@@ -9432,6 +9704,31 @@ mod tests {
 			"2027年12月25日"
 		);
 		assert_eq!(row_date_text("", 0), "");
+	}
+
+	#[test]
+	fn ack_list_parse() {
+		let root = net::dict_of(vec![(
+			"LIST",
+			Value::Array(vec![
+				net::dict_of(vec![
+					("ROOM_ID", Value::I64(100)),
+					("UNREAD_COUNT", Value::I64(3)),
+					("MENTION_UNREAD_COUNT", Value::I64(1)),
+				]),
+				//件数が欠けていても0として読む
+				net::dict_of(vec![("ROOM_ID", Value::I64(200))]),
+				//ROOM_IDが無いものは捨てる
+				net::dict_of(vec![("UNREAD_COUNT", Value::I64(9))]),
+			]),
+		)]);
+		let list = parse_ack_list(&root);
+		assert_eq!(list.len(), 2);
+		assert_eq!(list[0].room_id, 100);
+		assert_eq!(list[0].unread_count, 3);
+		assert_eq!(list[0].mention_unread_count, 1);
+		assert_eq!(list[1].room_id, 200);
+		assert_eq!(list[1].unread_count, 0);
 	}
 
 	#[test]
