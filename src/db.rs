@@ -13,7 +13,7 @@ pub struct Db {
 unsafe impl Send for Db {}
 unsafe impl Sync for Db {}
 
-const DB_VERSION: i64 = 5;
+const DB_VERSION: i64 = 6;
 
 //マイグレーション。添字+1がその版数になる
 const MIGRATION_LIST: &[&str] = &[
@@ -33,6 +33,8 @@ const MIGRATION_LIST: &[&str] = &[
 	"CREATE TABLE CACHE_MESSAGE (ID INTEGER NOT NULL PRIMARY KEY, ROOM_ID INTEGER NOT NULL, USER_ID INTEGER NOT NULL, TEXT TEXT NOT NULL, CREATE_AT TEXT NOT NULL); \
 	 CREATE INDEX CACHE_MESSAGE_ROOM ON CACHE_MESSAGE (ROOM_ID, ID); \
 	 CREATE TABLE CACHE_MESSAGE_FILE (MESSAGE_ID INTEGER NOT NULL, NUMBER INTEGER NOT NULL, FILE_ID INTEGER NOT NULL, MIMETYPE TEXT NOT NULL, URL TEXT NOT NULL, PRIMARY KEY (MESSAGE_ID, NUMBER));",
+	//V6: メッセージキャッシュのメンション一覧(背景ハイライト判定用)
+	"CREATE TABLE CACHE_MESSAGE_MENTION (MESSAGE_ID INTEGER NOT NULL, USER_ID INTEGER NOT NULL, PRIMARY KEY (MESSAGE_ID, USER_ID));",
 ];
 
 fn now_sec() -> i64 {
@@ -217,6 +219,7 @@ impl Db {
 	pub fn cache_clear_record(&self) {
 		let _ = self.exec("DELETE FROM CACHE_MESSAGE", &[]);
 		let _ = self.exec("DELETE FROM CACHE_MESSAGE_FILE", &[]);
+		let _ = self.exec("DELETE FROM CACHE_MESSAGE_MENTION", &[]);
 		let _ = self.exec("DELETE FROM CACHE_FILE", &[]);
 		let _ = self.exec("DELETE FROM CACHE_THUMB", &[]);
 	}
@@ -311,6 +314,7 @@ impl Db {
 		text: &str,
 		create_at: &str,
 		file_list: &[(i64, i64, &str, &str)],
+		mention_id_list: &[i64],
 	) {
 		let _ = self.exec(
 			"INSERT INTO CACHE_MESSAGE (ID, ROOM_ID, USER_ID, TEXT, CREATE_AT) \
@@ -342,6 +346,26 @@ impl Db {
 					Value::Text(mimetype.to_string()),
 					Value::Text(url.to_string()),
 				],
+			);
+		}
+		self.cache_message_update_mention_list(message_id, mention_id_list);
+	}
+
+	//メンション一覧だけ差し替える(編集通知・単体取得での更新用)
+	pub fn cache_message_update_mention_list(
+		&self,
+		message_id: i64,
+		mention_id_list: &[i64],
+	) {
+		let _ = self.exec(
+			"DELETE FROM CACHE_MESSAGE_MENTION WHERE MESSAGE_ID = ?1",
+			&[Value::Int(message_id)],
+		);
+		for user_id in mention_id_list {
+			let _ = self.exec(
+				"INSERT OR IGNORE INTO CACHE_MESSAGE_MENTION \
+				 (MESSAGE_ID, USER_ID) VALUES (?1, ?2)",
+				&[Value::Int(message_id), Value::Int(*user_id)],
 			);
 		}
 	}
@@ -377,6 +401,7 @@ impl Db {
 					text: column_list.get(2).cloned().unwrap_or_default(),
 					create_at: column_list.get(3).cloned().unwrap_or_default(),
 					file_list: Vec::new(),
+					mention_id_list: Vec::new(),
 				});
 			}
 			if let (Some(number), Some(file_id)) = (
@@ -390,6 +415,26 @@ impl Db {
 						mimetype: column_list.get(6).cloned().unwrap_or_default(),
 						url: column_list.get(7).cloned().unwrap_or_default(),
 					});
+				}
+			}
+		}
+		//メンション一覧は添付と直積にならないよう別クエリで取る
+		let mention_row_list = self.query_rows(
+			"SELECT N.MESSAGE_ID, N.USER_ID FROM CACHE_MESSAGE_MENTION N \
+			 WHERE N.MESSAGE_ID IN (SELECT ID FROM CACHE_MESSAGE \
+			 WHERE ROOM_ID = ?1 ORDER BY ID DESC LIMIT ?2)",
+			&[Value::Int(room_id), Value::Int(limit)],
+		);
+		for column_list in mention_row_list {
+			if let (Some(message_id), Some(user_id)) = (
+				column_list.first().and_then(|v| v.parse::<i64>().ok()),
+				column_list.get(1).and_then(|v| v.parse::<i64>().ok()),
+			) {
+				for message in message_list.iter_mut() {
+					if message.message_id == message_id {
+						message.mention_id_list.push(user_id);
+						break;
+					}
 				}
 			}
 		}
@@ -410,6 +455,10 @@ impl Db {
 		);
 		let _ = self.exec(
 			"DELETE FROM CACHE_MESSAGE_FILE WHERE MESSAGE_ID = ?1",
+			&[Value::Int(message_id)],
+		);
+		let _ = self.exec(
+			"DELETE FROM CACHE_MESSAGE_MENTION WHERE MESSAGE_ID = ?1",
 			&[Value::Int(message_id)],
 		);
 	}
@@ -632,6 +681,7 @@ pub struct CachedMessage {
 	pub text: String,
 	pub create_at: String,
 	pub file_list: Vec<CachedMessageFile>,
+	pub mention_id_list: Vec<i64>,
 }
 
 pub struct CachedMessageFile {
@@ -662,7 +712,7 @@ mod tests {
 			let db = Db::open(&path).unwrap();
 			assert_eq!(
 				db.query_one("SELECT VALUE FROM META WHERE NAME = 'DB_VERSION'", &[]),
-				Some("5".to_string())
+				Some("6".to_string())
 			);
 			assert!(db.setting_set("send_key", "enter"));
 			assert_eq!(db.setting_get("send_key"), Some("enter".to_string()));
@@ -685,12 +735,16 @@ mod tests {
 			assert_eq!(db.history_scroll_get(7), Some((123, -4)));
 			db.history_scroll_delete(7);
 			assert_eq!(db.history_scroll_get(7), None);
-			db.cache_message_put(7, 10, 3, "hello", "2026-12-20", &[(0, 99, "image/png", "https://example.invalid/99")]);
-			db.cache_message_put(7, 11, 3, "world", "2026-12-20", &[]);
+			db.cache_message_put(7, 10, 3, "hello", "2026-12-20", &[(0, 99, "image/png", "https://example.invalid/99")], &[3, 4]);
+			db.cache_message_put(7, 11, 3, "world", "2026-12-20", &[], &[]);
 			let cached_list = db.cache_message_list(7, 50);
 			assert_eq!(cached_list.len(), 2);
 			assert_eq!(cached_list[0].message_id, 11);
 			assert_eq!(cached_list[1].file_list[0].file_id, 99);
+			assert_eq!(cached_list[1].mention_id_list, vec![3, 4]);
+			assert!(cached_list[0].mention_id_list.is_empty());
+			db.cache_message_update_mention_list(11, &[5]);
+			assert_eq!(db.cache_message_list(7, 50)[0].mention_id_list, vec![5]);
 			db.cache_message_update_text(10, "edited");
 			assert_eq!(db.cache_message_list(7, 50)[1].text, "edited");
 			db.cache_message_delete(10);

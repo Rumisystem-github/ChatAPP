@@ -377,6 +377,21 @@ fn parse_attach_file_list(message: &Value) -> Vec<AttachFile> {
 	list
 }
 
+//メッセージのメンション一覧(MENTION_LIST、ユーザー内部IDの配列)。
+//古いサーバーで欠けている場合はNone(空一覧と区別し、既存行を消さないため)
+fn parse_mention_id_list(message: &Value) -> Option<Vec<i64>> {
+	let array = message.get("MENTION_LIST")?.as_array()?;
+	let mut list = Vec::new();
+	for item in array {
+		if let Some(user_id) = item.as_i64() {
+			if list.contains(&user_id) == false {
+				list.push(user_id);
+			}
+		}
+	}
+	Some(list)
+}
+
 struct MessageRow {
 	message_id: i64,
 	user_id: i64,
@@ -389,6 +404,7 @@ struct MessageRow {
 	body: gtk::TextView,
 	body_link_list: MessageLinkList,
 	file_list: Vec<AttachFile>,
+	mention_id_list: Vec<i64>,
 	file_box: gtk::Box,
 	icon: gtk::Image,
 	dummy_token: i64,
@@ -3320,9 +3336,10 @@ fn refresh_row_files(app: &SharedApp, row_index: usize) {
 }
 
 //自分宛メンションの行にCSSクラスを付け外しする(背景はプライマリカラー)。
+//判定はサーバーのMENTION_LIST参照で、本文は見ない。
 //自分のメッセージで自分にメンションした場合も対象にする
 fn refresh_mention_highlight(row: &MessageRow, self_user_id: i64) {
-	let mentioned = mention::is_mentioned(&row.text, self_user_id);
+	let mentioned = mention::is_mentioned(&row.mention_id_list, self_user_id);
 	if mentioned {
 		row.row.add_css_class("message-mentioned");
 	} else {
@@ -3338,6 +3355,7 @@ fn make_message_row(
 	create_at: &str,
 	dummy_token: i64,
 	file_list: Vec<AttachFile>,
+	mention_id_list: Vec<i64>,
 ) -> MessageRow {
 	let (pixbuf, head_text) = {
 		let borrowed = app.borrow();
@@ -3511,6 +3529,7 @@ fn make_message_row(
 		body,
 		body_link_list,
 		file_list,
+		mention_id_list,
 		file_box,
 		icon,
 		dummy_token,
@@ -3675,16 +3694,36 @@ fn insert_message_value(app: &SharedApp, message: &Value) -> bool {
 	let user_id = value_i64(message.get("USER_ID")).unwrap_or(0);
 	let text = value_text(message.get("TEXT")).unwrap_or_default();
 	let create_at = value_text(message.get("CREATE_AT")).unwrap_or_default();
+	let mention_id_list = parse_mention_id_list(message);
 	{
 		let borrowed = app.borrow();
 		if borrowed.deleted_id_set.contains(&message_id) {
 			return false;
 		}
-		if borrowed
-			.rows
-			.iter()
-			.any(|r| r.dummy_token == 0 && r.message_id == message_id)
-		{
+	}
+	//既にある行(キャッシュ表示後の同期・編集後の単体取得)は
+	//メンション一覧だけ最新へ差し替えて背景を付け直す
+	{
+		let mut borrowed = app.borrow_mut();
+		let self_user_id = borrowed.self_user_id;
+		let mut found = false;
+		for row in borrowed.rows.iter_mut() {
+			if row.dummy_token == 0 && row.message_id == message_id {
+				found = true;
+				if let Some(list) = &mention_id_list {
+					row.mention_id_list = list.clone();
+					refresh_mention_highlight(row, self_user_id);
+				}
+			}
+		}
+		if found {
+			if borrowed.inserting_from_cache == false {
+				if let Some(list) = &mention_id_list {
+					borrowed
+						.db
+						.cache_message_update_mention_list(message_id, list);
+				}
+			}
 			return false;
 		}
 	}
@@ -3723,10 +3762,20 @@ fn insert_message_value(app: &SharedApp, message: &Value) -> bool {
 				&text,
 				&create_at,
 				&cache_file_list,
+				mention_id_list.as_deref().unwrap_or(&[]),
 			);
 		}
 	}
-	let row = make_message_row(app, message_id, user_id, &text, &create_at, 0, file_list);
+	let row = make_message_row(
+		app,
+		message_id,
+		user_id,
+		&text,
+		&create_at,
+		0,
+		file_list,
+		mention_id_list.unwrap_or_default(),
+	);
 	insert_row_sorted(app, row);
 	handle_dummy_for_message(app, message_id, user_id);
 	true
@@ -3820,7 +3869,7 @@ fn add_dummy_message(
 		}
 		display_text.push_str(&format!("📎 {}", name));
 	}
-	let row = make_message_row(app, 0, self_user_id, &display_text, "", token, Vec::new());
+	let row = make_message_row(app, 0, self_user_id, &display_text, "", token, Vec::new(), Vec::new());
 	{
 		let mut borrowed = app.borrow_mut();
 		borrowed.msg_list.append(&row.row);
@@ -4149,6 +4198,16 @@ fn open_room(app: &SharedApp, room_id: i64, title: &str) {
 					Value::String(cached.create_at.clone()),
 				),
 				("FILE".to_string(), Value::Array(file_array)),
+				(
+					"MENTION_LIST".to_string(),
+					Value::Array(
+						cached
+							.mention_id_list
+							.iter()
+							.map(|user_id| Value::I64(*user_id))
+							.collect(),
+					),
+				),
 			]);
 			insert_message_value(app, &message);
 		}
@@ -5355,15 +5414,27 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 			}
 			match new_text {
 				Some(new_text) => {
+					//編集でメンション一覧も変わり得る。通知に無ければ単体取得で取り直す
+					let mention_id_list = frame
+						.get("MESSAGE")
+						.and_then(|message| parse_mention_id_list(message));
 					app.borrow()
 						.db
 						.cache_message_update_text(message_id, &new_text);
+					if let Some(list) = &mention_id_list {
+						app.borrow()
+							.db
+							.cache_message_update_mention_list(message_id, list);
+					}
 					let mut borrowed = app.borrow_mut();
 					let self_user_id = borrowed.self_user_id;
 					let mut found = false;
 					for row in borrowed.rows.iter_mut() {
 						if row.dummy_token == 0 && row.message_id == message_id {
 							row.text = new_text.clone();
+							if let Some(list) = &mention_id_list {
+								row.mention_id_list = list.clone();
+							}
 							let _ = render_message_body(&row.body, &row.body_link_list, &new_text);
 							refresh_mention_highlight(row, self_user_id);
 							row.edit_pending = false;
@@ -5384,6 +5455,10 @@ fn handle_stream_event(app: &SharedApp, frame: &Value) {
 						}
 					} else {
 						borrowed.pending_update.insert(message_id, new_text);
+					}
+					drop(borrowed);
+					if found && mention_id_list.is_none() {
+						fetch_message_detail(app, message_id);
 					}
 				}
 				None => fetch_message_detail(app, message_id),
@@ -9837,6 +9912,21 @@ mod tests {
 			"2027年12月25日"
 		);
 		assert_eq!(row_date_text("", 0), "");
+	}
+
+	#[test]
+	fn mention_id_list_parse() {
+		let message = net::dict_of(vec![(
+			"MENTION_LIST",
+			Value::Array(vec![Value::I64(100), Value::I64(999), Value::I64(100)]),
+		)]);
+		assert_eq!(parse_mention_id_list(&message), Some(vec![100, 999]));
+		//空配列は空一覧
+		let message = net::dict_of(vec![("MENTION_LIST", Value::Array(vec![]))]);
+		assert_eq!(parse_mention_id_list(&message), Some(Vec::new()));
+		//古いサーバーで欠けている場合はNone(落とさない)
+		let message = net::dict_of(vec![("TEXT", Value::String("hi".to_string()))]);
+		assert_eq!(parse_mention_id_list(&message), None);
 	}
 
 	#[test]

@@ -121,38 +121,10 @@ pub fn mention_id_list(text: &str) -> Vec<i64> {
 	id_list
 }
 
-//本文が指定ユーザーをメンションしているか(<@内部ID>形式)。
-//本文を複製せずバイト列のまま走査する。先頭の0は数値として寄せる
-pub fn is_mentioned(text: &str, user_id: i64) -> bool {
-	let byte_list = text.as_bytes();
-	let mut pos = 0;
-	while pos + 2 < byte_list.len() {
-		if byte_list[pos] == b'<' && byte_list[pos + 1] == b'@' {
-			let mut end = pos + 2;
-			let mut value: i64 = 0;
-			let mut overflow = false;
-			while end < byte_list.len() && byte_list[end].is_ascii_digit() {
-				let digit = (byte_list[end] - b'0') as i64;
-				match value.checked_mul(10) {
-					Some(next) => match next.checked_add(digit) {
-						Some(next) => value = next,
-						None => overflow = true,
-					},
-					None => overflow = true,
-				}
-				end += 1;
-			}
-			if end > pos + 2 && end < byte_list.len() && byte_list[end] == b'>' {
-				if overflow == false && value == user_id {
-					return true;
-				}
-				pos = end + 1;
-				continue;
-			}
-		}
-		pos += 1;
-	}
-	false
+//メンション一覧に指定ユーザーが含まれるか。
+//判定はサーバーのMENTION_LISTが正で、本文の<@内部ID>は見ない
+pub fn is_mentioned(id_list: &[i64], user_id: i64) -> bool {
+	id_list.contains(&user_id)
 }
 
 //<@内部ID>を@UIDへ戻す。対応表に無いIDはそのまま残す
@@ -286,22 +258,13 @@ mod tests {
 
 	#[test]
 	fn is_mentioned_basic() {
-		assert!(is_mentioned("<@100> 見て", 100));
-		assert!(is_mentioned("ねえ <@999> と <@100>", 100));
-		//先頭の0は数値として寄る
-		assert!(is_mentioned("<@00100> 見て", 100));
-		//別のID・前方一致では当たらない
-		assert!(is_mentioned("<@1000> 見て", 100) == false);
-		assert!(is_mentioned("<@10> 見て", 100) == false);
-		assert!(is_mentioned("メンションなし", 100) == false);
-		//壊れた形式は拾わない
-		assert!(is_mentioned("<@100 見て", 100) == false);
-		assert!(is_mentioned("<@ 100> 見て", 100) == false);
-		assert!(is_mentioned("<@100 > 見て", 100) == false);
-		assert!(is_mentioned("<@-100> 見て", 100) == false);
-		assert!(is_mentioned("@rumisan 見て", 100) == false);
-		//大きすぎる数字は無視して、後続の正常なメンションは拾う
-		assert!(is_mentioned("<@99999999999999999999> <@100>", 100));
-		assert!(is_mentioned("<@99999999999999999999>", 100) == false);
+		assert!(is_mentioned(&[100], 100));
+		assert!(is_mentioned(&[999, 100], 100));
+		//自分宛も対象(自己除外しない)
+		assert!(is_mentioned(&[100, 100], 100));
+		//別のID・空・欠落(空一覧)では当たらない
+		assert!(is_mentioned(&[1000], 100) == false);
+		assert!(is_mentioned(&[10], 100) == false);
+		assert!(is_mentioned(&[], 100) == false);
 	}
 }
